@@ -200,7 +200,10 @@ and MoE stay at 512). (4) *Elastic models use MLX's in-kernel masking* (`nativeM
 host-built causal/sliding masks on the fused path; gate `--native-mask-verify`). Measured so far
 only without NAX (M4 Max, interleaved A/B): E2B prefill +2% / +7% / +19% @2K / 4K / 16K and
 decode +5-17%, E4B up to +2% prefill; dense and MoE were within noise and keep host masks.
-`--no-native-mask` turns it off for an A/B. Warm (`APERTURA_BENCH_WARM=1`), median of 3: E2B 7973 / 7783 / 7065 tok/s
+`--no-native-mask` turns it off for an A/B. *Known cost on current MLX:* since MLX #4989
+(2026-11-28) the composed attention fallback zeroes NaNs after the softmax, one extra pass that
+costs E2B about 4% prefill at 2K-4K on a non-NAX GPU where native masking does not apply
+(accepted, not worked around — see `aptransformer/PERFORMANCE_ROADMAP.md` §3). Warm (`APERTURA_BENCH_WARM=1`), median of 3: E2B 7973 / 7783 / 7065 tok/s
 @2K / 4K / 8K, E4B 2702 / 2660 / 2500. The table above is cold single-process runs, which include
 MLX's one-time pipeline-state builds (~150 ms of GPU idle in a Metal System Trace) — the app
 should run a short warm-up prefill at model load.

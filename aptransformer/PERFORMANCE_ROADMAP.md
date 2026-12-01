@@ -518,6 +518,22 @@ token-identical to the PyTorch reference (`ESConformance`).
 
 ---
 
+### Known, accepted: MLX #4989 costs ~4% prefill on the composed attention fallback (2026-11-30)
+
+MLX `5a48f9cc2` (#4989, 2026-11-28) added an unconditional `nan_to_num` on the softmax output in
+the composed fallback of `scaled_dot_product_attention`, so a fully masked query row yields
+zeros instead of NaN (matching the fused Metal kernels). The fallback also runs on Metal
+whenever no fused kernel fits — on a non-NAX GPU that is every global layer (head_dim 512) at
+prefill — so each such call pays one more pass over [heads, q, k]. Bisected over 309 commits
+(warm, host masks, interleaved with the old pin): E2B prefill 7,917 → 7,616 tok/s @2048 and
+7,514 → 7,026 @4096; removing the line restores 7,874 / 7,480.
+
+Decision (Kolja, 2026-11-30): document, do not work around. It is a legitimate upstream fix,
+~4%, prefill only; avoiding it would mean composing global-layer prefill attention in the
+engine and tracking MLX's fallback by hand. `nativeMask` already leaves the fallback for calls
+with >= 1024 causal query rows (elastic models). Apertura's own masks (-1e30, diagonal always
+visible) never produce the NaN case. Nothing was reported upstream.
+
 ## 4. Also worth noting (not a kernel issue)
 
 - **Prefix caching (`ESSession`) is already the dominant real-world win** for long
