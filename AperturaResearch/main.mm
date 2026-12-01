@@ -1247,7 +1247,11 @@ static int facadeVerify(const std::string & modelDir, const std::string & person
             d.push_back(T.turnOpen); push(d, enc("user\n")); push(d, tok.encode(um, false));
             d.push_back(T.turnClose); push(d, enc("\n"));
             d.push_back(T.turnOpen); push(d, enc("model\n"));
-            d.push_back(T.channelOpen); push(d, enc("thought\n")); d.push_back(T.channelClose);
+            // Pre-close the empty thought channel only where the checkpoint's template does
+            // (E2B/E4B do not) — the facade follows the same config flag.
+            if (c.preclosesEmptyThought) {
+                d.push_back(T.channelOpen); push(d, enc("thought\n")); d.push_back(T.channelClose);
+            }
             first = false;
             refIds.push_back(sess.respond(d, sc));
         }
