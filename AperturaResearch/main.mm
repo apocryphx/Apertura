@@ -257,6 +257,82 @@ static void swaVerify(const es::ESWeightLoader & weights, es::ESModelConfig base
                 ok ? "PASS" : "FAIL");
 }
 
+// Native-mask verify: config.nativeMask off vs on (both fused), in lockstep on ONE forced token
+// stream. Off = host-built additive masks into SDPA; on = no mask, MLX masks in-kernel
+// (mask_mode="causal" + window_size). The math is identical (a masked key's weight is exactly 0
+// either way), but MLX may pick a different kernel for the mask-free call (e.g. the blocked
+// head-dim-512 kernel instead of the composed fallback), so the gate is the swa-verify one:
+// no argmax flip that the observed |dlogit| cannot explain. Covers the three shapes production
+// runs: chunked prefill (P > window so the sliding window bites), single-token decode, and a
+// short multi-token append (session turn; 2..8 rows take the vector kernel with causal).
+static void nativeMaskVerify(const es::ESWeightLoader & weights, es::ESModelConfig base, int P, int D) {
+    es::ESModelConfig cOff = base; cOff.fused = true; cOff.nativeMask = false;
+    es::ESModelConfig cOn  = base; cOn.fused  = true; cOn.nativeMask  = true;
+    es::ESGemma4TextForCausalLM lmOff(cOff, weights), lmOn(cOn, weights);
+    const int L = base.numHiddenLayers;
+
+    std::vector<int> toks(P);
+    for (int i = 0; i < P; ++i) toks[i] = 100 + i;
+
+    double maxAbs = 0, meanAbs = 0;
+    int flips = 0, unexplained = 0, steps = 0;
+    // Compare one pair of logits; returns the reference (off) argmax.
+    auto compare = [&](const mx::array & llOff, const mx::array & llOn, const char * what, int pos) {
+        mx::array fOff = mx::astype(llOff, mx::float32), fOn = mx::astype(llOn, mx::float32);
+        mx::array dl = mx::abs(mx::subtract(fOff, fOn));
+        mx::array dmaxA = mx::max(dl), dmeanA = mx::mean(dl);
+        int aOff = es::ESSampler::argmax(llOff), aOn = es::ESSampler::argmax(llOn);
+        mx::eval(dmaxA, dmeanA);
+        double dmax = dmaxA.item<float>();
+        maxAbs = std::max(maxAbs, dmax); meanAbs += dmeanA.item<float>(); steps++;
+        if (aOff != aOn) {
+            flips++;
+            mx::array srt = mx::sort(mx::topk(fOff, 2));
+            mx::eval(srt);
+            double margin = std::abs(srt.data<float>()[1] - srt.data<float>()[0]);
+            bool explained = (margin <= dmax);
+            if (!explained) unexplained++;
+            if (flips <= 5)
+                std::printf("  %s (pos %5d): flip off=%d on=%d  margin=%.3e |dlogit|max=%.3e  %s\n",
+                            what, pos, aOff, aOn, margin, dmax,
+                            explained ? "explained by accumulation" : "UNEXPLAINED");
+        }
+        return aOff;
+    };
+
+    es::ESKVCache cacheOff(L), cacheOn(L);
+    mx::array llOff = lmOff.lastLogits(toks, &cacheOff, 0); mx::eval(llOff);
+    mx::array llOn  = lmOn.lastLogits(toks,  &cacheOn,  0); mx::eval(llOn);
+    int pos = P, next = compare(llOff, llOn, "prefill", P - 1);
+    double preMax = maxAbs;
+
+    for (int d = 0; d < D; ++d) {
+        if (d == D / 2) {   // short multi-token append mid-stream (session-turn shape)
+            std::vector<int> turn = {next, 200, 201, 202, 203};
+            llOff = lmOff.lastLogits(turn, &cacheOff, pos); mx::eval(llOff);
+            llOn  = lmOn.lastLogits(turn,  &cacheOn,  pos); mx::eval(llOn);
+            pos += (int) turn.size();
+            next = compare(llOff, llOn, "append5", pos - 1);
+            continue;
+        }
+        llOff = lmOff.lastLogits({next}, &cacheOff, pos); mx::eval(llOff);
+        llOn  = lmOn.lastLogits({next},  &cacheOn,  pos); mx::eval(llOn);
+        pos += 1;
+        next = compare(llOff, llOn, "decode", pos - 1);
+    }
+
+    bool ok = (unexplained == 0);
+    std::printf("\n-- native-mask verify (prefill %d, chunk %d, window %d, %d steps) --\n",
+                P, base.prefillChunk, base.slidingWindow, D);
+    if (P <= base.slidingWindow)
+        std::printf("  WARNING: prefill %d <= window %d — the sliding window never bites; use a larger --prefill\n",
+                    P, base.slidingWindow);
+    std::printf("  prefill logits: max |dlogit| %.3e\n", preMax);
+    std::printf("  lockstep: max |dlogit| %.3e  mean %.3e  flips %d/%d (%.2f%%), unexplained %d\n",
+                maxAbs, meanAbs / std::max(1, steps), flips, steps, 100.0 * flips / std::max(1, steps), unexplained);
+    std::printf("  gate: %s  (native masking is numerically equivalent, not bit-exact)\n", ok ? "PASS" : "FAIL");
+}
+
 // Decode-shape numerics: fused vs unfused attention, in lockstep on a forced token stream.
 //
 // Why this is a different measurement from the attn_oproj probe. That probe runs a pure prefill
@@ -1793,6 +1869,7 @@ int main(int argc, const char * argv[]) {
                 "\n"
                 "VERIFY GATES (greedy-token match unless noted)\n"
                 "  --swa-verify       P1 sliding-window eviction off vs on (token identity)\n"
+                "  --native-mask-verify  host masks vs MLX in-kernel causal/window masking (lockstep)\n"
                 "  --swa-lockstep     P1 numerics: forced-stream |dlogit| + flip rate\n"
                 "  --fused-lockstep   fused vs unfused attention at DECODE shapes, where the\n"
                 "                     sdpa_vector kernel actually engages (prefill falls back)\n"
@@ -1836,6 +1913,8 @@ int main(int argc, const char * argv[]) {
                 "                             (Q4: +3.3-3.6%% decode at 99.4%% top-1 — roadmap P4)\n"
                 "  --prefill-chunk N          chunked prefill (default 512; 0 = whole-prompt) — P5\n"
                 "  --tiled-prefill N          op-level tiled prefill attention, K chunk N (0 = off)\n"
+                "  --native-mask / --no-native-mask   MLX in-kernel causal/window masking instead of host\n"
+                "                             masks (default: on for elastic models, off otherwise)\n"
                 "  --raw-kv                   raw-K global cache + fused decode kernel (half depth bytes)\n"
                 "  --raw-q8                   ... with per-row q8 packing (quarter depth bytes; lossy,\n"
                 "                             in-kernel register dequant — implies --raw-kv)\n"
@@ -1903,6 +1982,7 @@ int main(int argc, const char * argv[]) {
         bool bench    = hasFlag(argc, argv, "--bench");
         bool benchAsync = hasFlag(argc, argv, "--bench-async");
         bool swaVerifyFlag = hasFlag(argc, argv, "--swa-verify");
+        bool nativeMaskVerifyFlag = hasFlag(argc, argv, "--native-mask-verify");
         bool cacheVerifyFlag = hasFlag(argc, argv, "--cache-verify");
         bool stepVerifyFlag = hasFlag(argc, argv, "--step-verify");
         bool benchStepFlag = hasFlag(argc, argv, "--bench-step");
@@ -1948,6 +2028,9 @@ int main(int argc, const char * argv[]) {
         if (hasFlag(argc, argv, "--quant-kv-all")) config.quantKVGlobalOnly = false;
         // --raw-kv: raw-K global-layer cache + fused decode kernel (half the depth bytes)
         if (hasFlag(argc, argv, "--raw-kv")) config.rawKV = true;
+        // --native-mask: fused layers get no host mask; MLX masks in-kernel (causal + window)
+        if (hasFlag(argc, argv, "--native-mask")) config.nativeMask = true;
+        if (hasFlag(argc, argv, "--no-native-mask")) config.nativeMask = false;
         if (hasFlag(argc, argv, "--raw-q8")) { config.rawKV = true; config.rawKVQ8 = true; }
         config.moeSparse = hasFlag(argc, argv, "--moe-sparse");
         for (int i = 1; i < argc - 1; ++i)
@@ -2556,6 +2639,11 @@ int main(int argc, const char * argv[]) {
 
         if (swaVerifyFlag) {
             swaVerify(weights, config, prefillLen, decodeLen);
+            return 0;
+        }
+
+        if (nativeMaskVerifyFlag) {
+            nativeMaskVerify(weights, config, prefillLen, decodeLen);
             return 0;
         }
 

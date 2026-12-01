@@ -155,6 +155,13 @@ public:
     // Dual-path: false = probe-unfused (the research instrument; every op materializes).
     // true = performance-fused (mx::fast kernels + mx::compile). Must stay argmax bit-stable.
     bool fused = false;
+    // Native masking (fused path only): attention layers on the fused SDPA core get NO host-built
+    // additive mask; MLX applies causal (+ sliding window) masking inside the kernel
+    // (mask_mode="causal", window_size). Skips the O(seqQ*seqK) host mask per forward and lets
+    // MLX pick its mask-free kernels (e.g. the blocked head-dim-512 kernel on non-NAX GPUs).
+    // Layers on other cores (quant-KV, raw-K, tiled, unfused) and the compiled step keep masks.
+    // Default from profile.nativeMask (on for elastic models).
+    bool nativeMask = false;
 
     // Weight quantization for the linear projections (q/k/v/o, gate/up/down).
     // 0 = bf16 (canonical); 4 or 8 = affine group quantization at load. Norms/scalars/embed

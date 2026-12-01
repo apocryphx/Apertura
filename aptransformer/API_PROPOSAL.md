@@ -13,7 +13,7 @@ rounds/respond), and APSelectorTool (NSInvocation target/action adapter).
 speed; `--tools-verify` gates the full advertise→call→splice→answer loop end-to-end.
 Engine threading note: MLX streams are per-thread, so each APModel owns a dedicated
 engine thread (APEngineRunner) that performs the LOAD and all generation — this is a
-hard constraint of the MLX pin, not a style choice. Not yet implemented from this doc:
+hard constraint of MLX, not a style choice. Not yet implemented from this doc:
 memory tool, multimodal factories, structured output, probes.
 
 The product surface for embedding the Apertura engine in applications: **pure Objective-C

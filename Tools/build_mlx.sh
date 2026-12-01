@@ -1,44 +1,49 @@
 #!/bin/sh
-# build_mlx.sh — clone/check out and build the MLX static library the engine links against.
-#   sh Tools/build_mlx.sh            clone if missing, check out the pin, build
-#   sh Tools/build_mlx.sh --status   report pin vs checkout, no mutation
-# The pinned commit lives in Tools/mlx.pin (single source of truth — bump deliberately).
+# build_mlx.sh — build the MLX static library the engine links against.
+#   sh Tools/build_mlx.sh            clone if missing, build the checkout as it stands
+#   sh Tools/build_mlx.sh --update   fast-forward ../mlx to upstream main first, then build
+#   sh Tools/build_mlx.sh --status   report checkout vs last build, no mutation
+# MLX is plain upstream main, no fork, no patches, no pinned commit (the pin was dropped
+# 2026-11-30: its only reason, upstream failing to compile against the macOS 27 SDK, is fixed).
 # The checkout lives as a sibling of this repo (../mlx). The build is machine-specific
 # (libmlx.a bakes in an absolute metallib path) — rebuild per machine, never sync.
-# A dirty checkout away from the pin is never touched: stash or commit first.
+# After --update, re-run Tools/smoke.sh: MLX kernel changes shift numerics, and the gates
+# (not token identity with the previous build) are what says the new build is good.
 
 set -eu
 cd "$(dirname "$0")/.."            # repo root
 CODE="$(cd .. && pwd)"             # the code/ folder holding all siblings
 MLX="$CODE/mlx"
-
-PIN="$(sed -e 's/#.*//' -e '/^[[:space:]]*$/d' Tools/mlx.pin | head -1 | tr -d '[:space:]')"
-[ -n "$PIN" ] || { echo "error empty Tools/mlx.pin" >&2; exit 1; }
+STAMP="$MLX/build/.apertura-built-commit"   # the commit libmlx.a was last built from
 
 if [ ! -d "$MLX" ]; then
+    [ "${1:-}" = "--status" ] && { echo "error no checkout at $MLX" >&2; exit 1; }
     git -C "$CODE" clone https://github.com/ml-explore/mlx.git
 fi
 
 HEAD_NOW="$(git -C "$MLX" rev-parse HEAD)"
-DIRTY="$(git -C "$MLX" status --porcelain)"
+DIRTY="$(git -C "$MLX" status --porcelain --untracked-files=no)"
 
 if [ "${1:-}" = "--status" ]; then
-    echo "pin    $PIN"
+    BUILT="$(cat "$STAMP" 2>/dev/null || echo unknown)"
     echo "HEAD   $HEAD_NOW ($(git -C "$MLX" describe --tags --always))"
+    echo "built  $BUILT"
     [ -n "$DIRTY" ] && echo "state  dirty" || echo "state  clean"
-    [ "$HEAD_NOW" = "$PIN" ] && echo "match  yes" || echo "match  no"
+    [ "$HEAD_NOW" = "$BUILT" ] && echo "match  yes" || echo "match  no"
     exit 0
 fi
 
-if [ "$HEAD_NOW" != "$PIN" ]; then
+if [ "${1:-}" = "--update" ]; then
     if [ -n "$DIRTY" ]; then
-        echo "error ../mlx is dirty and not at the pin — stash or commit there first" >&2
+        echo "error ../mlx has uncommitted changes — stash or commit there first" >&2
         exit 1
     fi
-    git -C "$MLX" cat-file -e "$PIN^{commit}" 2>/dev/null || git -C "$MLX" fetch origin
-    git -C "$MLX" checkout --detach "$PIN"
+    git -C "$MLX" fetch origin
+    git -C "$MLX" checkout main
+    git -C "$MLX" merge --ff-only origin/main
+    HEAD_NOW="$(git -C "$MLX" rev-parse HEAD)"
 elif [ -n "$DIRTY" ]; then
-    echo "warn  ../mlx has uncommitted changes on top of the pin — building as-is"
+    echo "warn  ../mlx has uncommitted changes — building as-is"
 fi
 
 # A build tree configured at a different source path (checkout moved) poisons both the
@@ -56,6 +61,7 @@ LIB="$MLX/build/libmlx.a"
 METALLIB="$MLX/build/mlx/backend/metal/kernels/mlx.metallib"
 [ -f "$LIB" ]      || { echo "error missing $LIB" >&2; exit 1; }
 [ -f "$METALLIB" ] || { echo "error missing $METALLIB" >&2; exit 1; }
+[ -n "$DIRTY" ] && echo "$HEAD_NOW-dirty" > "$STAMP" || echo "$HEAD_NOW" > "$STAMP"
 
 echo "built mlx $(git -C "$MLX" describe --tags --always) -> $LIB"
 echo "      $METALLIB"

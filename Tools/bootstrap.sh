@@ -6,8 +6,8 @@
 # ObjCTokenizer lives as a sibling ../ObjCTokenizer (shared with ES-Archive), cloned
 # here if missing. Apertura.xcodeproj references it as a subproject, so the bare
 # project builds on its own.
-# MLX is NOT handled here: it lives as a sibling ../mlx, pinned via Tools/mlx.pin,
-# and libmlx.a must be rebuilt per machine (its metallib path bakes in absolutely) —
+# MLX is NOT handled here: it lives as a sibling ../mlx (plain upstream main), and
+# libmlx.a must be rebuilt per machine (its metallib path bakes in absolutely) —
 # run `sh Tools/build_mlx.sh` (see SYNC.md).
 
 set -eu

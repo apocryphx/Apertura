@@ -129,6 +129,7 @@ ESModelConfig ESModelConfig::fromConfigJSON(const std::string & configJsonPath) 
             if (text) c.preclosesEmptyThought = [text containsString:@"'<|channel>thought\\n<channel|>'"];
             else      c.preclosesEmptyThought = !c.hasPLE();
         }
+        c.nativeMask   = c.profile.nativeMask;
         return c;
     }
 }
@@ -143,6 +144,7 @@ ESExecutionProfile ESExecutionProfile::forConfig(const ESModelConfig & c) {
         p.family = ESModelFamily::elastic;
         p.prefillChunk = 1024;
         p.sharedKVPrefillSkip = true;
+        p.nativeMask = true;
     } else if (c.enableMoeBlock || c.numExperts > 0) {
         p.family = ESModelFamily::moe;
         p.moeSortMinPairs = 64;

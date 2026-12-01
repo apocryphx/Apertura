@@ -196,15 +196,26 @@ mx::array ESAttention::forwardFused(const mx::array & x, const mx::array & cos, 
     auto kv = keyValue(x, cos, sin, cache, sharedKV);
     mx::array Kfull = kv.first, Vfull = kv.second;
     const int seqK = Kfull.shape(1);
-    mx::array maskA = alignMask(maskF32, seqK);  // align to evicted K/V (no-op otherwise)
 
     // SDPA expects [B, heads, L, headDim]; GQA (numKV < numQ) handled internally.
     mx::array Q = mx::reshape(q,     {1, numQHeads_,  seq,  headDim_});
     mx::array K = mx::reshape(Kfull, {1, numKVHeads_, seqK, headDim_});
     mx::array V = mx::reshape(Vfull, {1, numKVHeads_, seqK, headDim_});
-    mx::array M = mx::reshape(mx::astype(maskA, x.dtype()), {1, 1, seq, seqK});  // additive
 
-    mx::array O = mx::fast::scaled_dot_product_attention(Q, K, V, scaling_, "", M);  // [1,numQ,seq,headDim]
+    mx::array O = Q;  // [1,numQ,seq,headDim]
+    if (maskF32.size() == 0) {
+        // Implicit mask (config.nativeMask): the queries are the LAST `seq` positions of the keys
+        // (true for the cache, the evicted sliding cache and the shared-KV scratch alike), which
+        // is exactly MLX's convention — causal in-kernel, plus the window on sliding layers
+        // (key visible iff 0 <= q - k < window, same as buildMask). One query row needs no causal.
+        O = mx::fast::scaled_dot_product_attention(Q, K, V, scaling_,
+                                                   isSliding_ ? slidingWindow_ : -1,
+                                                   seq > 1 ? "causal" : "");
+    } else {
+        mx::array maskA = alignMask(maskF32, seqK);  // align to evicted K/V (no-op otherwise)
+        mx::array M = mx::reshape(mx::astype(maskA, x.dtype()), {1, 1, seq, seqK});  // additive
+        O = mx::fast::scaled_dot_product_attention(Q, K, V, scaling_, /*window_size=*/-1, "", M);
+    }
 
     O = mx::transpose(mx::reshape(O, {numQHeads_, seq, headDim_}), {1, 0, 2});  // [seq, numQ, headDim]
     O = mx::reshape(O, {seq, numQHeads_ * headDim_});
@@ -344,7 +355,7 @@ mx::array ESAttention::forwardRawKV(const mx::array & x, const mx::array & cos, 
     mx::array Kf = mx::reshape(K, {1, numKVHeads_, seqK, headDim_});
     mx::array Vf = mx::reshape(V, {1, numKVHeads_, seqK, headDim_});
     mx::array M  = mx::reshape(mx::astype(maskF32, x.dtype()), {1, 1, seq, seqK});
-    mx::array O  = mx::fast::scaled_dot_product_attention(Q, Kf, Vf, scaling_, "", M);
+    mx::array O  = mx::fast::scaled_dot_product_attention(Q, Kf, Vf, scaling_, /*window_size=*/-1, "", M);
 
     O = mx::transpose(mx::reshape(O, {numQHeads_, seq, headDim_}), {1, 0, 2});
     O = mx::reshape(O, {seq, numQHeads_ * headDim_});

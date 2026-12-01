@@ -8,7 +8,9 @@
 //  once per model family in ESExecutionProfile::forConfig (ESModelConfig.mm) and read from
 //  config.profile, so every tuning decision and the measurement behind it live in one place.
 //
-//  Measurements: Apple M6 (12-core GPU, 24 GB), warm, median of 3 — see SESSION-2026-10-13.md.
+//  Measurements: Apple M6 (12-core GPU, 24 GB), warm, median of 3 — see SESSION-2026-10-13.md —
+//  unless a field says otherwise. That machine is gone (2026-11-30); newer fields are measured
+//  on an M4 Max (no NAX).
 
 namespace es {
 
@@ -33,6 +35,16 @@ struct ESExecutionProfile {
     // only, and skip them entirely in middle chunks (ESGemma4TextModel::forward lastOnly /
     // cacheOnly). Exact. E2B 2,477 -> 5,932 tok/s @2048 cold; middle-chunk skip +9.5% on top.
     bool sharedKVPrefillSkip = false;
+
+    // Elastic only: native masking (ESModelConfig::nativeMask starts from it) — fused attention
+    // layers get no host-built mask; MLX masks in-kernel (causal + sliding window). Numerically
+    // equivalent, not bit-exact (MLX picks a different kernel for the mask-free call); gate
+    // --native-mask-verify. M4 Max (no NAX), interleaved A/B, 2026-11-30: E2B prefill +2% @2K,
+    // +7% @4K, +19% @16K, decode +5-17%; E4B +0-2% prefill, decode +7% @8K. Dense/MoE: noise
+    // (their 512-token chunks never reach MLX's blocked head-dim-512 kernel), so off there.
+    // NOT measured on NAX (M5/M6) and no NAX machine is available any more; A/B with
+    // --no-native-mask if one turns up.
+    bool nativeMask = false;
 
     // MoE only: sort (token, expert) pairs by expert once a prefill has at least this many, so
     // gather_qmm runs one grouped GEMM per expert (NAX on M5+) instead of seq*k matvecs

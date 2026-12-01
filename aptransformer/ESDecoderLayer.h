@@ -52,6 +52,8 @@ public:
                                     ESKVCache *       cache,
                                     int               pastLen) const;
 
+    bool acceptsImplicitMask(int seq) const { return attn_.acceptsImplicitMask(seq); }
+
 private:
     int       layerIdx_;
     ESRMSNorm inputLN_, postAttnLN_, preFFLN_, postFFLN_;

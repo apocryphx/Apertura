@@ -36,6 +36,13 @@ public:
                       int               pastLen,
                       ESSharedKV *      sharedKV = nullptr) const;
 
+    // True when forward() for `seq` query rows takes the fused SDPA core, which accepts an EMPTY
+    // mask (size 0) meaning "standard causal mask, plus the sliding window on sliding layers" and
+    // has MLX apply it natively. Every other core needs the explicit additive mask.
+    bool acceptsImplicitMask(int seq) const {
+        return fused_ && !useQuantKV_ && !useRawKV_ && !(tiledKChunk_ > 0 && seq > 8);
+    }
+
 private:
     // Produce the full [numKV, seqK, headDim] K and V for this step: reuse the shared-KV scratch
     // for shared layers, else project/norm/RoPE, append to the cache, and (if a storing layer)

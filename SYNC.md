@@ -56,7 +56,7 @@ layout on both Macs so repo paths match:
 ```
 
 The older `~/Documents/GitHub.nosync/Resources/Models/…` paths may remain as symlinks into the
-volume (the M6 Mac mini has them since 2026-10-13). Bundles the app or CLI expect under
+volume (the M6 Mac mini had them from 2026-10-13; that machine is gone since 2026-11-30). Bundles the app or CLI expect under
 `…/Users/apocryphx/Models/` are symlinked from there, e.g.:
 
 ```sh
@@ -75,7 +75,7 @@ option only for future artifacts that are both huge and NOT publishable.
 | KV snapshots (`isolde-kv*.safetensors`, ~2 GB each) | rewritten on every persona edit → constant churn | app rebuilds one in ~90 s per mode, then it's cached |
 | Test fixtures (`aptransformerTests/Fixtures/*.safetensors`) | regenerable | `Tools/generate_fixtures.py` + friends (needs HF snapshots) |
 | Core Data store (chat history) | live SQLite + WAL; file sync corrupts it | see CloudKit below |
-| DerivedData, `libmlx.a` | machine-specific; metallib path bakes in absolutely | rebuild per machine: `sh Tools/build_mlx.sh` (checks out the commit in `Tools/mlx.pin`, so machines converge by each re-running it) |
+| DerivedData, `libmlx.a` | machine-specific; metallib path bakes in absolutely | rebuild per machine: `sh Tools/build_mlx.sh --update` (fast-forwards `../mlx` to upstream main and builds; machines converge by each re-running it — `--status` shows the commit each one built) |
 
 ## Chat history: CloudKit, not file sync
 
@@ -99,9 +99,8 @@ day. If a repo exists without a remote, that is a standing bug.
 1. `git clone https://github.com/apocryphx/Apertura.git` into `~/Developer/`
    (ObjCTokenizer is a sibling, `~/Developer/ObjCTokenizer`, shared with ES-Archive)
 2. `sh Tools/bootstrap.sh` (clones `../ObjCTokenizer` if missing + persona-repo hint)
-3. `sh Tools/build_mlx.sh` — clones `ml-explore/mlx` (plain upstream, no
-   fork) as `../mlx`, checks out the commit in `Tools/mlx.pin`, and builds
-   `libmlx.a` + the metallib
+3. `sh Tools/build_mlx.sh` — clones `ml-explore/mlx` (plain upstream main, no
+   fork, no pin) as `../mlx` and builds `libmlx.a` + the metallib
    (needs Xcode's Metal Toolchain: `xcodebuild -downloadComponent MetalToolchain` —
    without it the build quietly drops the M5/M6 Neural Accelerator kernels)
 4. `hf download` the `.apml` bundles you need (see Tier 2) — at least E2B, which

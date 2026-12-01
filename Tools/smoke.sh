@@ -5,7 +5,7 @@
 #
 # Checks, in order (each PASS / FAIL / SKIP; exit status 1 if anything FAILs):
 #   1. toolchain   Metal compiler present (without it MLX silently builds no kernels / no NAX)
-#   2. mlx         ../mlx at the Tools/mlx.pin commit, libmlx.a built, NAX kernels compiled in
+#   2. mlx         libmlx.a built from the commit ../mlx has checked out, NAX kernels compiled in
 #   3. build       AperturaResearch (Release, arm64)
 #   4. kit-tests   AperturaKit XCTests with APERTURAKIT_TEST_MODEL = the model (end-to-end
 #                  session + checkpoint round trip included)
@@ -46,15 +46,17 @@ else
 fi
 
 # 2. mlx
-PIN="$(sed -e 's/#.*//' -e '/^[[:space:]]*$/d' Tools/mlx.pin | head -1 | tr -d '[:space:]')"
+HEAD_MLX="$(git -C "$MLX" rev-parse HEAD 2>/dev/null)"
+BUILT_MLX="$(cat "$MLX/build/.apertura-built-commit" 2>/dev/null)"
 if [ ! -f "$MLX/build/libmlx.a" ]; then
     record mlx FAIL "no $MLX/build/libmlx.a — run: sh Tools/build_mlx.sh"
-elif [ "$(git -C "$MLX" rev-parse HEAD 2>/dev/null)" != "$PIN" ]; then
-    record mlx FAIL "../mlx is not at the pin ${PIN:0:9} — run: sh Tools/build_mlx.sh"
+elif [ "$BUILT_MLX" != "$HEAD_MLX" ]; then
+    record mlx FAIL "libmlx.a was not built from the checked-out commit ${HEAD_MLX:0:9} — run: sh Tools/build_mlx.sh"
 else
     NAX=$(nm "$MLX/build/libmlx.a" 2>/dev/null | grep -ci nax)
-    if [ "$NAX" -gt 0 ]; then record mlx PASS "pin ${PIN:0:9}, NAX kernels compiled in"
-    else record mlx FAIL "built WITHOUT NAX kernels (toolchain missing at build time?) — rebuild"; fi
+    DESC="$(git -C "$MLX" describe --tags --always)"
+    if [ "$NAX" -gt 0 ]; then record mlx PASS "$DESC, NAX kernels compiled in"
+    else record mlx FAIL "$DESC built WITHOUT NAX kernels (toolchain missing at build time?) — rebuild"; fi
 fi
 
 # 3. build

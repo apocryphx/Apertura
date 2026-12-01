@@ -69,7 +69,7 @@ Tools/                   PyTorch fixture generators (run once, in a torch env)
 ## Requirements
 
 - **macOS on Apple Silicon** (Metal), with Xcode's **Metal Toolchain** component installed (`xcodebuild -downloadComponent MetalToolchain`) — without it MLX can't compile its kernels and drops the M5/M6 Neural Accelerator path (see [GPU Neural Accelerators](#gpu-neural-accelerators-m5--m6)).
-- **[MLX](https://github.com/ml-explore/mlx)** — plain upstream, no fork, pinned to the commit in `Tools/mlx.pin` (the single source of truth; bump it deliberately after validating a newer upstream commit — an unpinned experiment was reverted on day one when upstream `main` failed to compile against the macOS 27 SDK). Checked out as a sibling directory (`../mlx`) and built locally as a static library; `sh Tools/build_mlx.sh` does clone + checkout of the pin + the CMake build (`cmake -B build -DBUILD_SHARED_LIBS=OFF -DMLX_BUILD_PYTHON_BINDINGS=OFF && cmake --build build --target mlx`), producing `build/libmlx.a` and `build/mlx/backend/metal/kernels/mlx.metallib`. It never touches a dirty checkout away from the pin, so local experiments survive; `--status` reports pin-vs-checkout drift. The Xcode project points at it via `MLX_ROOT`/`MLX_BUILD`/`MLX_METALLIB`. **Do not rely on `brew install mlx`** — a Homebrew mlx install could shadow the local checkout's headers while `-lmlx` links the local library, producing ABI-mismatch link errors; Homebrew's mlx isn't a build dependency of this project. (A fork was maintained here previously for iOS/Catalyst XCFramework packaging scripts and a smoke test; both were dropped once Apertura settled on macOS-only — the smoke test now lives at `Tools/MLXTest.h`/`.mm`.)
+- **[MLX](https://github.com/ml-explore/mlx)** — plain upstream `main`, no fork, no patches, no pinned commit. (A commit pin, `Tools/mlx.pin`, was kept from 2026-09-24 to 2026-11-30 because upstream `main` did not compile against the macOS 27 SDK; that is fixed upstream, so the pin is gone.) Checked out as a sibling directory (`../mlx`) and built locally as a static library; `sh Tools/build_mlx.sh` clones it if missing and runs the CMake build (`cmake -B build -DBUILD_SHARED_LIBS=OFF -DMLX_BUILD_PYTHON_BINDINGS=OFF && cmake --build build --target mlx`), producing `build/libmlx.a` and `build/mlx/backend/metal/kernels/mlx.metallib`. `--update` fast-forwards the checkout to upstream `main` first (refusing if it has uncommitted changes, so local experiments survive); `--status` reports the checked-out commit against the one `libmlx.a` was built from. After an update run `Tools/smoke.sh`: MLX kernel changes shift numerics in the last bits, so greedy output can differ from the previous build's after a few dozen tokens — the gates decide whether a build is good, not token identity across MLX versions. The Xcode project points at it via `MLX_ROOT`/`MLX_BUILD`/`MLX_METALLIB`. **Do not rely on `brew install mlx`** — a Homebrew mlx install could shadow the local checkout's headers while `-lmlx` links the local library, producing ABI-mismatch link errors; Homebrew's mlx isn't a build dependency of this project. (A fork was maintained here previously for iOS/Catalyst XCFramework packaging scripts and a smoke test; both were dropped once Apertura settled on macOS-only — the smoke test now lives at `Tools/MLXTest.h`/`.mm`.)
 - **[ObjCTokenizer](https://github.com/apocryphx/ObjCTokenizer)** — a pure-Objective-C, byte-identical HuggingFace tokenizer, used for encode/decode. Checked out as a sibling folder, `../ObjCTokenizer` (shared with ES-Archive; `sh Tools/bootstrap.sh` clones it), and referenced by `Apertura.xcodeproj` as a subproject.
 - **Model weights** — a Gemma-4 HuggingFace snapshot (`config.json` + sharded safetensors + `tokenizer.json`).
 - **(Conformance only)** a Python env with `torch` + `transformers` to regenerate fixtures from the reference implementation. Not needed to run inference.
@@ -165,11 +165,14 @@ generation would reproduce bf16's answer exactly. Full tables and method: roadma
 
 ## GPU Neural Accelerators (M5 / M6)
 
+> These numbers are from 2026-10-13, on an M6 Mac mini and the then-pinned MLX (`d9add9d`). That
+> machine is no longer available: the current MLX and everything added since (including native
+> masking) are validated without NAX only, and this section has not been re-measured.
+
 Apple's M5-generation GPUs and later carry matrix units ("Neural Accelerators") in every GPU
 core; MLX enables them on Metal 4 at GPU generation ≥ 17 (the M6 reports `applegpu_g18g`). MLX drives them through its NAX kernels — quantized matmul, GEMM and fused attention — and
-picks them at runtime (`is_nax_available()`), so the engine needs no code change: the pinned MLX
-already has them. Measured 2026-10-13 on an **Apple M6** (12-core GPU, 24 GB), same binary
-linked against two builds of the pinned MLX, NAX on vs forced off (`-DMLX_METAL_NO_NAX`);
+picks them at runtime (`is_nax_available()`), so the engine needs no code change. Measured 2026-10-13 on an **Apple M6** (12-core GPU, 24 GB), same binary
+linked against two builds of the same MLX commit (`d9add9d`), NAX on vs forced off (`-DMLX_METAL_NO_NAX`);
 `--bench-eager`, one arm per process, cold-gated (die ≤ 52 °C), prefill tok/s:
 
 | Model | 256 | 512 | 1024 | 2048 | 4096 | 8192 |
@@ -193,7 +196,11 @@ expert* before `gather_qmm(sorted_indices=true)`, turning seq×k matvecs into on
 expert (26B-A4B ~140 → 626 tok/s @4096; the sorted kernel is also closer to an fp32 reference,
 rel-L2 4.7e-3 vs 7.9e-3). (3) *Middle prefill chunks skip the shared-KV layers entirely* (only
 the final chunk's last row needs them), and elastic models default to 1024-token chunks (dense
-and MoE stay at 512). Warm (`APERTURA_BENCH_WARM=1`), median of 3: E2B 7973 / 7783 / 7065 tok/s
+and MoE stay at 512). (4) *Elastic models use MLX's in-kernel masking* (`nativeMask`: no
+host-built causal/sliding masks on the fused path; gate `--native-mask-verify`). Measured so far
+only without NAX (M4 Max, interleaved A/B): E2B prefill +2% / +7% / +19% @2K / 4K / 16K and
+decode +5-17%, E4B up to +2% prefill; dense and MoE were within noise and keep host masks.
+`--no-native-mask` turns it off for an A/B. Warm (`APERTURA_BENCH_WARM=1`), median of 3: E2B 7973 / 7783 / 7065 tok/s
 @2K / 4K / 8K, E4B 2702 / 2660 / 2500. The table above is cold single-process runs, which include
 MLX's one-time pipeline-state builds (~150 ms of GPU idle in a Metal System Trace) — the app
 should run a short warm-up prefill at model load.
@@ -215,7 +222,7 @@ and silently builds **without** NAX — a working but 2-3× slower prefill on M5
 
 ## Conformance
 
-**Machine check:** `Tools/smoke.sh [bundle.apml]` (default: the E2B bundle) verifies a machine end to end in about a minute — Metal toolchain, MLX at the pin with NAX compiled in, the CLI build, the AperturaKit tests with a real model (session + checkpoint round trip), snapshot restore byte-identity (`--persist-verify`), PyTorch fixture conformance when the fixture and its source are present, and a warm benchmark. Run it after setting up a machine, bumping MLX, or touching the engine.
+**Machine check:** `Tools/smoke.sh [bundle.apml]` (default: the E2B bundle) verifies a machine end to end in about a minute — Metal toolchain, `libmlx.a` built from the checked-out MLX commit with NAX compiled in, the CLI build, the AperturaKit tests with a real model (session + checkpoint round trip), snapshot restore byte-identity (`--persist-verify`), PyTorch fixture conformance when the fixture and its source are present, and a warm benchmark. Run it after setting up a machine, updating MLX, or touching the engine.
 
 `Tools/generate_fixtures.py` (run once in a torch env) captures the reference's intermediate tensors and greedy token sequence. `ESConformance` loads them and reports per-op deviation (max / median / p99); the acceptance gate is **exact per-position argmax and greedy token-id match**, with numeric tolerances set to the bf16 floor. Cross-engine divergence at near-ties (Metal/MLX vs MPS/PyTorch vs llama.cpp) is the expected floating-point-order floor, not a correctness gap.
 

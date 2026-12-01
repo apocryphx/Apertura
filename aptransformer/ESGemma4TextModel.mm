@@ -2,6 +2,7 @@
 #include "ESWeightLoader.h"
 
 #include <cmath>
+#include <optional>
 #include <vector>
 
 namespace es {
@@ -156,8 +157,12 @@ mx::array ESGemma4TextModel::forward(const std::vector<int> & tokens, ESKVCache 
     // causal mask + p-RoPE. (head_dim differs by type, so the two RoPEs produce different cos/sin.)
     auto localCS  = localRope_->cosSin(seq, pastLen);
     auto globalCS = globalRope_->cosSin(seq, pastLen);
-    mx::array maskSliding = buildMask(seq, pastLen, /*sliding=*/true, blockIds.empty() ? nullptr : &blockIds);
-    mx::array maskFull    = buildMask(seq, pastLen, /*sliding=*/false);
+    // Masks are built lazily: with config.nativeMask, layers on the fused SDPA core take an empty
+    // mask (MLX masks in-kernel) and the O(seq * seqK) host build is skipped when no layer asks.
+    // Bidirectional image blocks (blockIds) are not expressible as causal + window, so a forward
+    // that carries them keeps the explicit sliding mask.
+    const mx::array noMask = mx::zeros({0, 0}, mx::float32);
+    std::optional<mx::array> maskSlidingOpt, maskFullOpt;
 
     // Elastic-model state: shared-KV scratch (per forward) and the per-layer input embeddings
     // (token identity from the ids — pad at soft-token positions — context from the scattered h).
@@ -190,14 +195,21 @@ mx::array ESGemma4TextModel::forward(const std::vector<int> & tokens, ESKVCache 
             h = lastRow(h);
             localCS  = {lastRow(localCS.first),  lastRow(localCS.second)};
             globalCS = {lastRow(globalCS.first), lastRow(globalCS.second)};
-            maskSliding = lastRow(maskSliding);
-            maskFull    = lastRow(maskFull);
+            if (maskSlidingOpt) maskSlidingOpt = lastRow(*maskSlidingOpt);
+            if (maskFullOpt)    maskFullOpt    = lastRow(*maskFullOpt);
             if (hasPLE_) pleInputs = lastRow(pleInputs);
             rows = 1;
         }
         bool sliding = config_.isSliding(i);                 // hybrid local:global schedule
         const auto & cs   = sliding ? localCS : globalCS;
-        const auto & mask = sliding ? maskSliding : maskFull;
+        const bool implicit = config_.nativeMask && layers_[i]->acceptsImplicitMask(rows) &&
+                              !(sliding && !blockIds.empty());
+        auto & maskOpt = sliding ? maskSlidingOpt : maskFullOpt;
+        if (!implicit && !maskOpt) {
+            mx::array m = buildMask(seq, pastLen, sliding, (sliding && !blockIds.empty()) ? &blockIds : nullptr);
+            maskOpt = (rows == seq) ? m : lastRow(m);
+        }
+        const mx::array & mask = implicit ? noMask : *maskOpt;
         mx::array pli = mx::array(0.0f);
         const mx::array * pliPtr = nullptr;
         if (hasPLE_) { pli = mx::reshape(mx::slice(pleInputs, {0, i, 0}, {rows, i + 1, ple}), {rows, ple}); pliPtr = &pli; }
@@ -222,14 +234,17 @@ mx::array ESGemma4TextModel::forwardDev(const mx::array & tokenIds, ESKVCache * 
 
     auto localCS  = localRope_->cosSin(seq, pastLen);
     auto globalCS = globalRope_->cosSin(seq, pastLen);
-    mx::array maskSliding = buildMask(seq, pastLen, /*sliding=*/true);
-    mx::array maskFull    = buildMask(seq, pastLen, /*sliding=*/false);
+    const mx::array noMask = mx::zeros({0, 0}, mx::float32);   // see forward(): lazy masks
+    std::optional<mx::array> maskSlidingOpt, maskFullOpt;
 
     ESSharedKV shared;
     for (int i = 0; i < config_.numHiddenLayers; ++i) {
         bool sliding = config_.isSliding(i);
         const auto & cs   = sliding ? localCS : globalCS;
-        const auto & mask = sliding ? maskSliding : maskFull;
+        const bool implicit = config_.nativeMask && layers_[i]->acceptsImplicitMask(seq);
+        auto & maskOpt = sliding ? maskSlidingOpt : maskFullOpt;
+        if (!implicit && !maskOpt) maskOpt = buildMask(seq, pastLen, sliding);
+        const mx::array & mask = implicit ? noMask : *maskOpt;
         h = compiledTail
             ? layers_[i]->forwardDecodeCompiled(h, cs.first, cs.second, mask, cache, pastLen)
             : layers_[i]->forward(h, cs.first, cs.second, mask, cache, pastLen, nullptr, &shared);
