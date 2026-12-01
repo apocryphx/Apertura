@@ -309,7 +309,15 @@ token-identical to the PyTorch reference (`ESConformance`).
 - **Impact:** large at long context (bounds 5/6 of layers); ~none at ctx ≤ window.
 - **Effort:** medium. **Risk:** medium (touches cache + attention; conformance-gated).
 
-### P2 — Stop materializing the O(seq²) attention mask · **INVESTIGATED → REJECTED (2026-07-20)**
+### P2 — Stop materializing the O(seq²) attention mask · **REJECTED 2026-07-20 → ADOPTED for elastic models 2026-11-30**
+
+> **Update 2026-11-30 (MLX `854d7940f`, M4 Max).** The rejection below held for the MLX of
+> July. On current MLX the mask-free path wins where it reaches the blocked head-dim-512
+> kernel: `config.nativeMask` (causal + `window_size` in-kernel, host masks built lazily) is the
+> default for E2B/E4B — E2B prefill +2% / +7% / +19% @2K / 4K / 16K, decode +5-17%; 12B/31B
+> within noise, so dense/MoE keep host masks. Gate `--native-mask-verify`. The July
+> `sdpaCausalMode` code no longer exists. See SESSION-2026-11-30.md.
+
 
 > **Tried and dropped — it's a net LOSS.** Implemented `mx::fast SDPA` built-in modes
 > (`"causal"` for global layers, no-mask for decode) behind `sdpaCausalMode` and measured
@@ -505,8 +513,8 @@ token-identical to the PyTorch reference (`ESConformance`).
   **Numerics: measurable at depth** — 4-token per-op conformance bit-identical to the safe
   build (bf16 output rounding hides fp32-ULP differences), but the 1408-token PyTorch
   oracle reads max |Δlogit| 1.250 vs 1.125 safe, and free-running greedy on a real 70-token
-  prompt diverges from the safe build after ~40 tokens. An ε mode that buys nothing. Pinned
-  build untouched; the fast-math library lives in `../mlx/build-fastmath` for reference.
+  prompt diverges from the safe build after ~40 tokens. An ε mode that buys nothing. The
+  fast-math library (`../mlx/build-fastmath`, built from the old pin) was deleted 2026-11-30.
 
 ---
 

@@ -25,13 +25,14 @@
 //      agreement, less speed — dominated by Q4. Take Q4 when the last few % matter;
 //      keep Q8 when byte-stable output across runs does.
 //    • fused = true: mx::fast SDPA + compile. ~5-14% decode; ALWAYS prefer it
-//      (argmax-stable). NOTE (2026-07-21): for THIS model flash only covers decode
-//      (vector kernel, d=256 sliding); at prefill NO layer is flash-eligible
-//      (full kernel supports d in {64,80,128}, ours are 256/512) — prefill attention
-//      is the composite path, and the O(L^2) sliding waste is bounded by
-//      prefillChunk (P5), not by flash.
+//      (argmax-stable). Kernel coverage for THIS model (MLX 854d7940f, 2026-11-30):
+//      decode takes the vector kernel on both layer types; at prefill the full kernel
+//      covers the sliding layers (d=256), while global layers (d=512) are fused only on
+//      NAX GPUs, or without NAX via the blocked kernel when the call is mask-free causal
+//      with >= 1024 query rows (see nativeMask) — otherwise the composed fallback. The
+//      O(L^2) sliding waste is bounded by prefillChunk (P5), not by flash.
 //    • quantKVBits is a CAPACITY lever, NOT a speed one. The quantized-KV attention
-//      path forgoes flash (MLX 0.31.2 has no quantized SDPA; flash XOR quant-KV),
+//      path forgoes flash (MLX has no quantized SDPA; flash XOR quant-KV),
 //      and the two-call quantized path is SLOWER than flash+bf16-KV at EVERY
 //      context <= 64K (measured, isolated attention + full model). Set it only to
 //      fit a very long KV cache in RAM; for speed leave it 0. See ESAttention.

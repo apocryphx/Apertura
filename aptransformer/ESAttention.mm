@@ -135,7 +135,7 @@ mx::array ESAttention::forward(const mx::array & x,
                                ESSharedKV *      sharedKV) const {
     // ── Attention path selection (see PERFORMANCE FINDINGS in ESModelConfig.h) ──
     // quantKVBits>0 takes the hand-rolled quantized-KV path, which FORGOES flash
-    // (MLX 0.31.2 has no quantized SDPA — flash XOR quant-KV are mutually exclusive,
+    // (MLX has no quantized SDPA — flash XOR quant-KV are mutually exclusive,
     // same as mlx-lm). Measured: flash+bf16-KV beats the two-call quantized path at
     // EVERY context <= 64K (prefill +19%, decode +4% at 1.5K), so quantKVBits is a
     // CAPACITY lever (fit a long KV cache in RAM), NOT a speed one — for speed leave

@@ -336,16 +336,14 @@ static void nativeMaskVerify(const es::ESWeightLoader & weights, es::ESModelConf
 // Decode-shape numerics: fused vs unfused attention, in lockstep on a forced token stream.
 //
 // Why this is a different measurement from the attn_oproj probe. That probe runs a pure prefill
-// forward at the fixture's seq_len, and at those shapes mx::fast::scaled_dot_product_attention
-// does NOT engage a fused kernel at all: sdpa_full supports head_dim {64,80,96,128} (Apertura is
-// 256/512) and sdpa_vector requires seq <= 8. use_fallback returns true, so "fused" there is
-// MLX's fallback COMPOSITION versus Apertura's manual one — two composed graphs, differing mainly
-// in GQA handling (MLX broadcasts 5-D, Apertura materialises repeatKV 3-D), hence different GEMM
-// tiling and reduction order.
+// forward at the fixture's seq_len, where mx::fast::scaled_dot_product_attention routes by shape:
+// the full kernel (seq > 8) or MLX's fallback COMPOSITION, which differs from Apertura's manual
+// one mainly in GQA handling (MLX broadcasts 5-D, Apertura materialises repeatKV 3-D), hence
+// different GEMM tiling and reduction order.
 //
-// At decode the routing changes: seq=1 with gqa 2 satisfies (seq * gqa) <= 32 and head_dim 256 is
-// supported, so LOCAL layers hit the real fused vector kernel. Global layers (head_dim 512) still
-// fall back. That mix is what production generation actually runs, and nothing measured it.
+// At decode the routing changes: seq=1 takes the fused vector kernels (head_dim 256 and 512 are
+// both supported as of MLX 854d7940f). That is what production generation actually runs, and
+// the prefill probe does not measure it.
 //
 // Gate: unfused is the reference-faithful path (98.8-100% within 1 ULP of PyTorch at prefill), so
 // this reports how far the fused path moves from it, per decode step.
