@@ -115,14 +115,6 @@ public:
     // Execution policy for this model family (chunk default, prefill skips, MoE sort, warm-up):
     // see ESExecutionProfile.h. Set by fromConfigJSON; never changes what the model computes.
     ESExecutionProfile profile;
-    // Op-level tiled ("flash at graph level") prefill attention: process K/V in chunks of N keys
-    // with an online-softmax merge (running row max + normalizer in f32), instead of materializing
-    // the full [heads, seqQ, seqK] score matrix that the composite SDPA fallback round-trips ~5
-    // times through DRAM. Targets the 10 global d=512 layers, whose unwindowed K grows with depth
-    // (the whole quadratic prefill term — see WIDE_HEAD_ATTENTION.md); chunk-sized transients can
-    // stay SLC-resident across the per-chunk op chain. Prefill shapes only (seq > 8); decode and
-    // the quantized-KV path are untouched. 0 = off; try 1024.
-    int tiledKChunk = 0;
     int vocabSize         = 262144;
     int padTokenId        = 0;      // text_config.pad_token_id — PLE row used for image soft tokens
     int maxPositionEmbeddings = 262144;
@@ -160,7 +152,7 @@ public:
     // additive mask; MLX applies causal (+ sliding window) masking inside the kernel
     // (mask_mode="causal", window_size). Skips the O(seqQ*seqK) host mask per forward and lets
     // MLX pick its mask-free kernels (e.g. the blocked head-dim-512 kernel on non-NAX GPUs).
-    // Layers on other cores (quant-KV, raw-K, tiled, unfused) and the compiled step keep masks.
+    // Layers on other cores (quant-KV, raw-K, unfused) and the compiled step keep masks.
     // Default from profile.nativeMask (on for elastic models).
     bool nativeMask = false;
 

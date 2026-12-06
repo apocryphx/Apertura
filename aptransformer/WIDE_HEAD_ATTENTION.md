@@ -276,8 +276,9 @@ point Apertura at it by overriding `LIBRARY_SEARCH_PATHS`, `MLX_METALLIB` and
 
 ## Prefill is closed on M4 (2026-08-20) — counter-level attribution
 
-The op-level exploration (tiled/online-softmax prefill attention, `config.tiledKChunk`,
-gates `--tiled-verify` / `--tiled-lockstep`) ended in a decisive negative with full
+The op-level exploration (tiled/online-softmax prefill attention; the code — `config.tiledKChunk`,
+`--tiled-prefill`, gates `--tiled-verify` / `--tiled-lockstep` — was deleted 2026-12-06 and lives
+in git history before that date) ended in a decisive negative with full
 attribution. Synthetic decomposition at the global-layer shape (d512, nKV4, groups8,
 seqQ 512):
 
