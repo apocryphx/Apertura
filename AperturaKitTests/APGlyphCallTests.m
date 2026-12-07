@@ -86,6 +86,21 @@ static NSString * const kHall = @"\U0001F3DB️";   // 🏛️
     [self assertText:text scansTo:@"⟦⟁|The echoes of a name⟧"];
 }
 
+- (void)testCallWrappedInMarkdownMarkers {
+    // as Isolde wrote it: the whole line in a code span
+    NSString * text = [NSString stringWithFormat:@"She speaks.\n\n`%@ %@ [noise as a catalyst]`\n\nAfter.", kEye, kTri];
+    [self assertText:text scansTo:@"She speaks.\n\n⟦⟁|noise as a catalyst⟧After."];
+    text = [NSString stringWithFormat:@"**%@ %@ [bold]**", kEye, kTri];
+    [self assertText:text scansTo:@"⟦⟁|bold⟧"];
+    text = [NSString stringWithFormat:@"*%@ %@ [italic]*\n*and a stage direction*", kEye, kTri];
+    [self assertText:text scansTo:@"⟦⟁|italic⟧*and a stage direction*"];
+    // a wrapper that opens ordinary prose stays prose
+    [self assertText:@"*I close my eyes.*\n`code` here" scansTo:@"*I close my eyes.*\n`code` here"];
+    // a wrapped Eye mid-line still looks at nothing
+    text = [NSString stringWithFormat:@"The syntax is `%@ %@ [Intent]`.", kEye, kTri];
+    [self assertText:text scansTo:text];
+}
+
 - (void)testEyeWithoutVariationSelectorAndWithoutSpaces {
     NSString * text = [NSString stringWithFormat:@"%@%@[tight]", kEyeBare, kTri];
     [self assertText:text scansTo:@"⟦⟁|tight⟧"];

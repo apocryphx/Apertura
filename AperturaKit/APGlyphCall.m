@@ -7,6 +7,9 @@ const NSUInteger APGlyphCallMaximumIntentLength = 4000;
 static BOOL apIsVariationSelector(unichar c) { return c == 0xFE0F || c == 0xFE0E; }
 static BOOL apIsInlineSpace(unichar c)       { return c == ' ' || c == '\t' || c == 0x00A0; }
 static BOOL apIsNewline(unichar c)           { return c == '\n' || c == '\r'; }
+/// Markdown emphasis or code-span markers a model may put around a call line.
+static BOOL apIsWrapper(unichar c)           { return c == '`' || c == '*' || c == '_'; }
+static const NSUInteger kMaximumWrapperLength = 3;
 
 #pragma mark - APGlyphModulation
 
@@ -134,6 +137,7 @@ typedef NS_ENUM(NSInteger, APGlyphMatch) {
     NSMutableString * _buffer;      // text not yet released
     BOOL _atLineStart;              // the buffer begins at a line start
     BOOL _afterCall;                // drop the whitespace that follows a call
+    BOOL _afterCallWrapper;         // …and, directly after its "]", the closing wrapper
 }
 
 - (instancetype)initWithSyntax:(APGlyphCallSyntax *)syntax {
@@ -154,6 +158,14 @@ typedef NS_ENUM(NSInteger, APGlyphMatch) {
     NSUInteger i = 0;
     while (i < n && apIsInlineSpace([b characterAtIndex:i])) i++;
     if (i == n) return APGlyphMatchPartial;
+
+    // ---- optional Markdown wrapper: `call`, **call**, *call* ----
+    NSUInteger wrapper = 0;
+    while (i < n && wrapper < kMaximumWrapperLength && apIsWrapper([b characterAtIndex:i])) { i++; wrapper++; }
+    if (wrapper) {
+        while (i < n && apIsInlineSpace([b characterAtIndex:i])) i++;
+        if (i == n) return APGlyphMatchPartial;
+    }
 
     // ---- trigger (variation selectors ignored) ----
     for (NSUInteger k = 0; k < _trigger.length; k++, i++) {
@@ -227,6 +239,8 @@ static void apAppendText(NSMutableArray<APGlyphScanEvent *> * events, NSString *
             BOOL sawNewline = NO;
             while (i < _buffer.length) {
                 unichar c = [_buffer characterAtIndex:i];
+                if (_afterCallWrapper && apIsWrapper(c)) { i++; continue; }
+                _afterCallWrapper = NO;         // a wrapper closes only right after "]"
                 if (apIsNewline(c)) sawNewline = YES;
                 else if (!apIsInlineSpace(c)) break;
                 i++;
@@ -249,6 +263,7 @@ static void apAppendText(NSMutableArray<APGlyphScanEvent *> * events, NSString *
                 [_buffer deleteCharactersInRange:NSMakeRange(0, length)];
                 _atLineStart = NO;
                 _afterCall = YES;
+                _afterCallWrapper = YES;
                 continue;
             }
             _atLineStart = NO;                                  // prose: release the line
@@ -275,6 +290,7 @@ static void apAppendText(NSMutableArray<APGlyphScanEvent *> * events, NSString *
     [_buffer setString:@""];
     _atLineStart = YES;
     _afterCall = NO;
+    _afterCallWrapper = NO;
     return events;
 }
 

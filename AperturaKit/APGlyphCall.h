@@ -84,7 +84,10 @@ NS_ASSUME_NONNULL_BEGIN
 ///
 ///     line start, optional spaces · trigger · modulation · "[" intent "]"
 ///
-/// (spaces between the three parts are optional). A trigger anywhere else on a line, a
+/// (spaces between the three parts are optional). The line may be wrapped in Markdown
+/// code-span or emphasis markers (`…`, **…**, *…*): up to three of them before the
+/// trigger and the run directly after the closing bracket are part of the call and are
+/// dropped with it. A trigger anywhere else on a line, a
 /// trigger followed by an unknown glyph, or a line that stops matching is prose and is
 /// released unchanged — a decorative Eye never calls. Brackets inside the intent nest;
 /// the call completes at the bracket that closes the first one. An intent may wrap over
