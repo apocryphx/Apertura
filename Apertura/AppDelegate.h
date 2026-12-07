@@ -12,7 +12,7 @@
 
 @interface AppDelegate : NSObject <NSApplicationDelegate>
 
-@property (readonly, strong) NSPersistentContainer *persistentContainer;
+@property (readonly, strong) NSPersistentContainer * _Nonnull persistentContainer;
 
 /// The chat coordinator, for the headless-quit checkpoint flow (set by
 /// MainSplitViewController in -viewDidLoad).

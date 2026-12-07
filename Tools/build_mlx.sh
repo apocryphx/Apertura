@@ -54,7 +54,11 @@ if [ -f "$CACHE" ] && [ "$(sed -n 's/^CMAKE_HOME_DIRECTORY:INTERNAL=//p' "$CACHE
     rm -rf "$MLX/build"
 fi
 
-cmake -S "$MLX" -B "$MLX/build" -DBUILD_SHARED_LIBS=OFF -DMLX_BUILD_PYTHON_BINDINGS=OFF
+# Deployment target: MLX defaults to the HOST macOS version (27.3 on a 27.3 machine), which makes
+# every libmlx.a object "built for newer macOS than being linked" against the project's 27.0
+# targets. Pin it to the project's MACOSX_DEPLOYMENT_TARGET (NAX kernels need >= 26.2).
+cmake -S "$MLX" -B "$MLX/build" -DBUILD_SHARED_LIBS=OFF -DMLX_BUILD_PYTHON_BINDINGS=OFF \
+      -DCMAKE_OSX_DEPLOYMENT_TARGET=27.0
 cmake --build "$MLX/build" --target mlx
 
 LIB="$MLX/build/libmlx.a"
