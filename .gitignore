@@ -24,3 +24,8 @@ aptransformerTests/Fixtures/*.safetensors
 persona/
 /Persona*.md
 /Isolde*.md
+
+# DeviceGate (iOS gate runner): build outputs, see Tools/build_ios_gate.sh
+DeviceGate/build/
+DeviceGate/lib/
+DeviceGate/DeviceGate/mlx.metallib

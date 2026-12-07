@@ -1867,6 +1867,18 @@ int main(int argc, const char * argv[]) {
         std::printf("modelDir : %s\n", modelDir.c_str());
         std::printf("fixtures : %s\n", fixturesPath.c_str());
         std::printf("device   : %s\n", useCPU ? "CPU (MLX cpu backend)" : "GPU (Metal)");
+        if (!useCPU) {  // which GPU MLX sees, and whether its NAX kernel paths are enabled
+            const auto & info = mx::device_info();
+            auto get = [&](const char * k) -> std::string {
+                auto it = info.find(k);
+                if (it == info.end()) return "?";
+                if (auto * str = std::get_if<std::string>(&it->second)) return *str;
+                return std::to_string(std::get<size_t>(it->second));
+            };
+            std::printf("gpu      : %s (%s), memory %s, NAX %s\n", get("device_name").c_str(),
+                        get("architecture").c_str(), get("memory_size").c_str(),
+                        mx::metal::is_nax_available() ? "on" : "off");
+        }
 
         es::ESModelConfig config = es::ESModelConfig::fromConfigJSON(modelDir + "/config.json");
         config.computeDtype = mx::bfloat16;
