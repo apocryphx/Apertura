@@ -148,18 +148,25 @@ scale, so the Q4 bundle *is* the trained lattice to bf16 precision. Every publis
 (`apocryphx/gemma-4-*-apml`) has used this recipe since 2026-10-09; measured against each
 model's bf16 QAT checkpoint on an M4 Max:
 
-| Model | weights bit-exact | within 1 bf16 ulp | top-1 vs bf16, 2176-tok prompt ×256 | 9907-tok prompt ×256 |
-|---|---:|---:|---:|---:|
-| 31B | 90.7% | 100% | 255/256 | **256/256** |
-| 12B | 90.3% | 100% | 254/256 | 252/256 |
-| 26B-A4B | 93.5% | 100% | 254/256 | 250/256 |
-| E2B | 90.4% | 100% | 251/256 | 254/256 |
-| E4B | 90.4% | 100% | 251/256 | 252/256 |
+| Model | weights bit-exact | within 1 bf16 ulp | top-1 vs bf16, ~2.06K-tok prompt ×256 | ~9.9K-tok prompt ×256 | short probes |
+|---|---:|---:|---:|---:|---:|
+| 31B | 90.7% | 100% | 253/256 | 252/256 | 59/60 |
+| 12B | 90.3% | 100% | 250/256 | 251/256 | 67/67 |
+| 26B-A4B | 93.5% | 100% | 254/256 | 252/256 | 69/69 |
+| E2B | 90.4% | 100% | 252/256 | 250/256 | 57/57 |
+| E4B | 90.4% | 100% | 253/256 | 254/256 | 70/70 |
+
+Top-1 columns re-measured 2026-12-06 (MLX `7666ea571`) with `--vs-bf16`: the two long prompts are
+War and Peace excerpts plus an analysis instruction (`Tools/make_vsbf16_prompts.py`), the short
+probes are the three built-in questions, counted up to the end of the answer. Each model is
+prompted with its own chat template. Earlier E2B/E4B figures (251/256, 116/116, 115/116) came
+from a probe that pre-closed the empty thought channel on those two models, which their template
+does not do; they are not comparable with the rows above.
 
 The weights that are not bit-identical differ by one bf16 rounding step — the checkpoint stores
 bf16 roundings of `k·d`, so no single bf16 step can hit every element; this is the ceiling for a
 4-bit affine format. The previous affine group-64 bundles measured 12-28% bit-exact and 87-95%
-top-1 on the same prompts; the lattice recipe costs ~5% decode throughput vs group 64 on the 31B.
+top-1 on the original long prompts (October 2026); the lattice recipe costs ~5% decode throughput vs group 64 on the 31B.
 Top-1 is teacher-forced: both models see the bf16 answer as context, so 256/256 means free greedy
 generation would reproduce bf16's answer exactly. Full tables and method: roadmap §1d.
 
@@ -211,7 +218,7 @@ should run a short warm-up prefill at model load.
 Decode is unchanged (E2B 68-78, E4B 36-41, 12B 15-18 tok/s in both builds): single-token decode
 runs the matrix-vector kernels, which are bandwidth-bound and don't use the accelerators.
 Fidelity is unchanged too: E2B `--vs-bf16` 115/116 + 255/256 (1653-tok prompt) with NAX vs
-116/116 + 253/256 without, and fixture conformance against the E2B QAT checkpoint passes 14/14
+116/116 + 253/256 without (2026-10-13, old probe — see the fidelity table note), and fixture conformance against the E2B QAT checkpoint passes 14/14
 gates (unfused and fused) on both. A kernel probe against an fp32 CPU reference shows NAX
 quantized matmul with identical error to the classic kernel and NAX attention at the bf16
 rounding floor (rel-L2 1.6e-3 vs 3.6e-3). Greedy outputs of the two builds fork only at bf16
