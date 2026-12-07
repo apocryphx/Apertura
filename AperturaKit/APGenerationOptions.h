@@ -20,6 +20,21 @@ FOUNDATION_EXPORT const NSInteger APVisualTokenBudgetDefault;
 @property (nonatomic) float topP;                        // 1.0 == off
 @property (nonatomic) NSInteger maximumResponseTokens;   // 0 == until end-of-turn/context
 
+/// A separate budget for the thought channel, local backend only. 0 (the default) keeps
+/// the single budget: every generated token — reasoning, answer, tool-call text — counts
+/// against `maximumResponseTokens`.
+///
+/// When > 0 the turn is budgeted in parts:
+///   - reasoning: at most this many thought-channel tokens. When they are spent the
+///     channel is CLOSED for the model (the close marker is forced in place of the next
+///     sampled token) and the turn goes on to the answer;
+///   - answer: `maximumResponseTokens` then counts answer tokens only (0 = unlimited);
+///   - tool calls: the text of a grammar call is free, and BOTH counts start again from
+///     zero after every tool round — what the model writes after a tool's result has the
+///     full budgets (so a glyph call line, written as answer text, costs nothing either).
+/// The context limit and the tool-round cap still bound the turn as a whole.
+@property (nonatomic) NSInteger maximumReasoningTokens;
+
 /// LCG seed for sampled decoding. 0 is the engine default — the value every build
 /// before this property used — so existing callers are unaffected. Distinct non-zero
 /// seeds give distinct reproducible sample streams; greedy decoding ignores it.

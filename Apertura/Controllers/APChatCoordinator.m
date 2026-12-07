@@ -657,12 +657,13 @@ static NSString * apChipNote(NSString * name, NSString * detail) {
     options.topP = (float)[d doubleForKey:AperturaGenTopPKey];
     options.seed = (unsigned long long)[d integerForKey:AperturaGenSeedKey];
     options.visualTokenBudget = apVisualTokenBudgetSetting();
-    // Max tokens 0 = auto: headroom for thought channels and tool rounds (a legend
-    // inscription alone can run several hundred tokens; truncation mid-call would abort
-    // the dispatch).
+    // Split budget: the setting (0 = auto, 8192) bounds the visible answer; reasoning has
+    // its own 4096, after which the thought channel is closed and the answer follows.
+    // Both counts start again after every tool round, and the text of a call is free
+    // (truncation mid-call would abort the dispatch).
     NSInteger maxTokens = [d integerForKey:AperturaGenMaxTokensKey];
-    options.maximumResponseTokens = maxTokens > 0 ? maxTokens
-                                  : (self.session.reasoningEnabled ? 2048 : 1024);
+    options.maximumResponseTokens = maxTokens > 0 ? maxTokens : 8192;
+    options.maximumReasoningTokens = 4096;
 
     __weak typeof(self) weakSelf = self;
     self.currentTask =

@@ -34,6 +34,7 @@ const NSInteger APVisualTokenBudgetDefault = 280;
     o.topK = self.topK;
     o.topP = self.topP;
     o.maximumResponseTokens = self.maximumResponseTokens;
+    o.maximumReasoningTokens = self.maximumReasoningTokens;
     o.seed = self.seed;
     o.visualTokenBudget = self.visualTokenBudget;
     return o;

@@ -311,7 +311,7 @@ static NSString * apBytesString(unsigned long long bytes) {
     self.topKField = [self fieldWithLabel:@"Top-K (0 = off)" below:self.tempField];
     self.topPField = [self fieldWithLabel:@"Top-P (1 = off)" below:self.topKField];
     self.seedField = [self fieldWithLabel:@"Seed (0 = default)" below:self.topPField];
-    self.maxField  = [self fieldWithLabel:@"Max tokens (0 = auto)" below:self.seedField];
+    self.maxField  = [self fieldWithLabel:@"Max answer tokens (0 = auto)" below:self.seedField];
 
     // Image detail: the visual-token budget per picture on the local backend (model card
     // "Variable Image Resolution"). The Google backend ignores it.

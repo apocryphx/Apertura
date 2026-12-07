@@ -65,6 +65,60 @@
     APGenerationOptions * copy = [det copy];
     copy.maximumResponseTokens = 7;
     XCTAssertEqual(det.maximumResponseTokens, 0);   // copy is independent
+    XCTAssertEqual(det.maximumReasoningTokens, 0);  // single budget by default
+    copy.maximumReasoningTokens = 9;
+    XCTAssertEqual(((APGenerationOptions *) [copy copy]).maximumReasoningTokens, 9);
+}
+
+/// Split budget: the reasoning cap closes the thought channel and the turn still answers;
+/// the answer cap then bounds the answer alone. Needs APERTURAKIT_TEST_MODEL.
+- (void)testReasoningBudgetClosesTheThoughtAndTheAnswerFollows {
+    NSString * modelPath = NSProcessInfo.processInfo.environment[@"APERTURAKIT_TEST_MODEL"];
+    if (modelPath.length == 0) XCTSkip(@"set APERTURAKIT_TEST_MODEL to run the split-budget test");
+    NSError * err = nil;
+    APModel * model = [APModel modelWithContentsOfURL:[NSURL fileURLWithPath:modelPath]
+                                        configuration:nil error:&err];
+    XCTAssertNotNil(model, @"%@", err);
+
+    APLocalSession * session = [[APLocalSession alloc] initWithModel:model];
+    session.callbackQueue = dispatch_queue_create("test.cb", DISPATCH_QUEUE_SERIAL);
+    session.reasoningEnabled = YES;
+
+    XCTestExpectation * primed = [self expectationWithDescription:@"primed"];
+    [session primeWithMessages:@[ [APMessage systemMessageWithText:@"You are a careful assistant."] ]
+                    completion:^(NSError * e) { XCTAssertNil(e); [primed fulfill]; }];
+    [self waitForExpectations:@[ primed ] timeout:600];
+
+    APGenerationOptions * opts = [APGenerationOptions deterministicOptions];
+    opts.maximumReasoningTokens = 24;
+    opts.maximumResponseTokens = 40;
+
+    __block NSInteger thoughtTokens = 0, answerTokens = 0;
+    NSMutableString * answer = [NSMutableString string];
+    __block APResponse * response = nil;
+    XCTestExpectation * done = [self expectationWithDescription:@"responded"];
+    [session respondToMessage:[APMessage userMessageWithText:
+        @"Think step by step, at length, about how many primes lie below 200, then write a "
+        @"long essay about each of them."]
+                      options:opts
+                 deltaHandler:^(APResponseDelta * d) {
+                     if (d.isThought) thoughtTokens += d.tokenCount;
+                     else if (d.kind == APResponseDeltaKindText) { answerTokens += d.tokenCount; [answer appendString:d.text]; }
+                 }
+                   completion:^(APResponse * r, NSError * e) {
+                       XCTAssertNil(e);
+                       response = r;
+                       [done fulfill];
+                   }];
+    [self waitForExpectations:@[ done ] timeout:600];
+
+    NSLog(@"split budget — thought %ld tokens, answer %ld tokens: %@",
+          (long) thoughtTokens, (long) answerTokens, answer);
+    XCTAssertGreaterThan(thoughtTokens, 0, @"the model should have reasoned");
+    XCTAssertLessThanOrEqual(thoughtTokens, 24);
+    XCTAssertGreaterThan(answer.length, 0u, @"the answer must follow the closed thought");
+    XCTAssertLessThanOrEqual(answerTokens, 40);
+    XCTAssertEqual(response.finishReason, APFinishReasonMaxTokens);
 }
 
 - (void)testModelConfigurationDefaults {

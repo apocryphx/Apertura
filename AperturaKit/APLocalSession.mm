@@ -353,9 +353,13 @@ static std::string apSnapshotFingerprint(APModel * model, const std::vector<int>
     }
 
     // ---- context pre-flight ----
+    // Split budget (maximumReasoningTokens > 0): the loop below counts reasoning, answer
+    // and tool-call tokens apart, so the pre-flight bound is the context alone.
     NSInteger limit = [self contextLimit];
+    const NSInteger reasoningCap = MAX(opts.maximumReasoningTokens, 0);
+    const NSInteger answerCap = reasoningCap > 0 ? MAX(opts.maximumResponseTokens, 0) : 0;
     NSInteger maxNew = APLocalSessionResponseTokenBudget(
-        limit, _pos, (NSInteger)d.size(), opts.maximumResponseTokens);
+        limit, _pos, (NSInteger)d.size(), reasoningCap > 0 ? 0 : opts.maximumResponseTokens);
     if (maxNew < 1) {
         [self deliver:^{ completion(nil, APMakeError(APErrorContextOverflow,
             @"context limit reached; reset the session or raise maximumContextLength")); }];
@@ -423,6 +427,7 @@ static std::string apSnapshotFingerprint(APModel * model, const std::vector<int>
     size_t emitted = 0;
     bool inThought = false, thoughtLabelPending = false, answerLeadPending = false;
     bool inToolCall = false, sawToolCallClose = false;
+    NSInteger thoughtTokens = 0, answerTokens = 0;       // split budget; call text is free
     APFinishReason reason = APFinishReasonMaxTokens;
     // Scanner output, in order. Once a call is pending, whatever followed it in the same
     // delta waits until the call has run (it is replayed after the response splice). Past
@@ -480,6 +485,16 @@ static std::string apSnapshotFingerprint(APModel * model, const std::vector<int>
         if (tokId == T.channelClose)   { emitDeltas(0); inThought = false; answerLeadPending = true; }
         if (tokId == T.toolCallOpen)   { emitDeltas(0); flushGlyph(); inToolCall = true; }
         if (tokId == T.toolCallClose)  { emitDeltas(0); inToolCall = false; sawToolCallClose = true; }
+        if (inToolCall || tokId == T.toolCallClose) return;
+        if (inThought || tokId == T.channelClose) thoughtTokens += 1; else answerTokens += 1;
+    };
+    // Room for one more token: the context (tool responses spliced mid-turn count there
+    // too), then the single budget or, split, the answer's. Reasoning is not stopped
+    // here — its budget closes the channel instead (below).
+    auto budgetLeft = [&]() -> bool {
+        if (_pos + 3 >= limit) return false;
+        if (reasoningCap <= 0) return (int) out.size() < sc.maxNewTokens;
+        return inThought || answerCap <= 0 || answerTokens < answerCap;
     };
     noteToken(next);
     emitDeltas(1);
@@ -494,7 +509,7 @@ static std::string apSnapshotFingerprint(APModel * model, const std::vector<int>
     };
     while (true) {
         // ---- sample until end-of-turn / budget / cancel / a completed tool call ----
-        while ((int) out.size() < sc.maxNewTokens) {
+        while (budgetLeft()) {
             if (next == sc.eosTokenId && !pendingGlyphArgs) { reason = APFinishReasonEndOfTurn; break; }
             if ([task isCancelled])    { reason = APFinishReasonCancelled;  break; }
             if (callPending()) break;
@@ -502,6 +517,8 @@ static std::string apSnapshotFingerprint(APModel * model, const std::vector<int>
             mx::eval(ll);
             @synchronized(self) { _pos += 1; }
             next = sampler.sample(ll);
+            // Reasoning budget spent: close the channel for the model; the answer follows.
+            if (reasoningCap > 0 && inThought && thoughtTokens >= reasoningCap) next = T.channelClose;
             out.push_back(next);
             progress.completedUnitCount = (int64_t)out.size();
             noteToken(next);
@@ -557,6 +574,7 @@ static std::string apSnapshotFingerprint(APModel * model, const std::vector<int>
         mx::eval(ll);
         @synchronized(self) { _pos += (int) splice.size(); }
         answerLeadPending = true;                        // trim newline after the response
+        thoughtTokens = answerTokens = 0;                // split budget: each tool round starts afresh
         if (glyphScanner) {                              // the answer resumes at a line start
             NSArray<APGlyphScanEvent *> * deferred = [glyphDeferred copy];
             [glyphDeferred removeAllObjects];
