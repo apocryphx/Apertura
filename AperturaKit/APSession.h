@@ -38,6 +38,8 @@ NS_ASSUME_NONNULL_BEGIN
       arguments:(NSDictionary<NSString *, id> *)arguments result:(NSString *)result;
 @end
 
+@class APGlyphCallSyntax;
+
 @interface APSession : NSObject
 
 @property (weak, nullable) id<APSessionDelegate> delegate;
@@ -60,6 +62,15 @@ NS_ASSUME_NONNULL_BEGIN
 /// --excise-verify). Turns that ran tools, were cancelled mid-thought, or hit the token
 /// budget keep their full trace for that turn. Set NO to keep reasoning in context.
 @property (nonatomic) BOOL excludesReasoningFromContext;
+
+/// A glyph-line call syntax (APGlyphCall.h): when set, a line of the model's answer of
+/// the form trigger · modulation · [intent] is dispatched to the syntax's tool exactly
+/// like a grammar tool call — mediated by the delegate, recorded in the turn as a tool
+/// call, its result returned to the model — and the line itself is not shown as text.
+/// The tool is NOT advertised in the system turn; put `promptNote` (or your own words)
+/// into the primed system message. Set before the first respond. Local sessions only;
+/// other backends ignore it. Default nil.
+@property (nullable, strong) APGlyphCallSyntax *glyphCallSyntax;
 
 /// Ingest the standing prefix (persona / instructions) once. v1 accepts
 /// system/user/assistant messages (no tool role).

@@ -23,6 +23,48 @@ static NSString * const kGoogleModelDefaultsKey = @"AperturaGoogleModel";     //
 static NSString * const kKeychainService = @"com.elarity.Apertura";
 static NSString * const kKeychainAccount = @"GeminiAPIKey";
 
+// The Eye (👁️ ⟁ [intent]) — Isolde's glyph syntax for anthropic_research. The Anthropic
+// key is the Keychain item the research-excursion MCP server already uses
+// (`security add-generic-password -s research-excursion-anthropic -a isolde -w`), or
+// ANTHROPIC_API_KEY in the environment. The Eye exists only while a key does.
+static NSString * const kEyeEnabledDefaultsKey      = @"AperturaEyeEnabled";            // default YES
+static NSString * const kResearchKeychainDefaultsKey = @"AperturaResearchKeychainService";
+static NSString * const kResearchModelDefaultsKey    = @"AperturaResearchModel";
+static NSString * const kResearchKeychainService     = @"research-excursion-anthropic";
+
+static NSDictionary * apResearchKeychainQuery(void) {
+    NSString * service = [NSUserDefaults.standardUserDefaults stringForKey:kResearchKeychainDefaultsKey];
+    return @{ (id)kSecClass : (id)kSecClassGenericPassword,
+              (id)kSecAttrService : service.length ? service : kResearchKeychainService,
+              (id)kSecMatchLimit : (id)kSecMatchLimitOne };
+}
+
+/// Whether a key can be found — attributes only, so this never asks for Keychain access.
+static BOOL apResearchKeyExists(void) {
+    if (NSProcessInfo.processInfo.environment[@"ANTHROPIC_API_KEY"].length) return YES;
+    NSMutableDictionary * query = [apResearchKeychainQuery() mutableCopy];
+    query[(id)kSecReturnAttributes] = @YES;
+    CFTypeRef out = NULL;
+    OSStatus status = SecItemCopyMatching((__bridge CFDictionaryRef)query, &out);
+    if (out) CFRelease(out);
+    return status == errSecSuccess;
+}
+
+/// The key itself. The item was created by /usr/bin/security, so the first read from
+/// Apertura makes macOS ask whether Apertura may use it ("Always Allow" settles it).
+static NSString * apReadResearchAPIKey(void) {
+    NSString * env = NSProcessInfo.processInfo.environment[@"ANTHROPIC_API_KEY"];
+    if (env.length) return env;
+    NSMutableDictionary * query = [apResearchKeychainQuery() mutableCopy];
+    query[(id)kSecReturnData] = @YES;
+    CFTypeRef out = NULL;
+    if (SecItemCopyMatching((__bridge CFDictionaryRef)query, &out) != errSecSuccess) return nil;
+    NSString * key = [[[NSString alloc] initWithData:(__bridge_transfer NSData *)out
+                                            encoding:NSUTF8StringEncoding]
+        stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    return key.length ? key : nil;
+}
+
 #pragma mark - Keychain (Gemini API key)
 
 static NSString * apReadAPIKey(void) {
@@ -532,7 +574,7 @@ static NSString * apChipNote(NSString * name, NSString * detail) {
                         : reasoning ? @"Priming Isolde (reasoning) — fast if snapshotted…"
                                     : @"Priming Isolde — fast if the persona snapshot is cached…"];
     NSDate * t0 = [NSDate date];
-    [self.session primeWithMessages:@[ [APMessage systemMessageWithText:persona] ]
+    [self.session primeWithMessages:@[ [APMessage systemMessageWithText:[self systemTextForPersona:persona]] ]
                            cacheURL:[self personaSnapshotURLForReasoning:reasoning]
                          completion:^(NSError * primeError) {
         if (primeError) {
@@ -848,7 +890,8 @@ static NSString * apChipNote(NSString * name, NSString * detail) {
     }
 
     NSMutableArray<APMessage *> * prime = [NSMutableArray arrayWithCapacity:turns.count + 1];
-    if (persona.length) [prime addObject:[APMessage systemMessageWithText:persona]];
+    if (persona.length)
+        [prime addObject:[APMessage systemMessageWithText:[self systemTextForPersona:persona]]];
     [prime addObjectsFromArray:turns];
 
     NSDate * t0 = [NSDate date];
@@ -994,6 +1037,55 @@ static NSString * apChipNote(NSString * name, NSString * detail) {
         @"replace" : @{ @"type" : @"string", @"description" : @"the new text" } },
                         @"required" : @[ @"find", @"replace" ] }
               target:self action:@selector(handleRevisePersona:completion:)]];
+
+    [self registerEyeSyntax];
+}
+
+/// The Eye: `👁️ ⟁ [intent]` on a line of its own calls anthropic_research with the intent
+/// as the question. Three ways of looking map onto the tool's two depths plus a framing
+/// line. The tool is not declared in the tool grammar — Isolde learns the syntax from a
+/// note appended to the system turn (systemTextForPersona:) and never writes a grammar
+/// call for it. Local backend only (the kit scans glyph lines in APLocalSession), and
+/// only while an Anthropic key can be found.
+- (void)registerEyeSyntax {
+    NSUserDefaults * d = NSUserDefaults.standardUserDefaults;
+    if (![self.session isKindOfClass:APLocalSession.class]) return;
+    if ([d objectForKey:kEyeEnabledDefaultsKey] && ![d boolForKey:kEyeEnabledDefaultsKey]) return;
+    if (!apResearchKeyExists()) return;
+
+    APAnthropicResearchTool * research = [[APAnthropicResearchTool alloc]
+        initWithAPIKeyProvider:^NSString * { return apReadResearchAPIKey(); }];
+    NSString * model = [d stringForKey:kResearchModelDefaultsKey];
+    if (model.length) research.model = model;
+
+    self.session.glyphCallSyntax = [APGlyphCallSyntax
+        syntaxWithTrigger:@"👁️" tool:research textArgument:@"question"
+              modulations:@[
+        [APGlyphModulation modulationWithGlyph:@"⟁"
+            meaning:@"the high-resolution, truth-filtered look: a thorough search, sources weighed "
+                    @"against each other. The slowest and most complete."
+            arguments:@{ @"depth" : @"thorough" } framing:nil],
+        [APGlyphModulation modulationWithGlyph:@"🌊"
+            meaning:@"the broad drift: a quick survey of the wider landscape around a theme."
+            arguments:@{ @"depth" : @"quick" }
+            framing:@"Give a broad overview of the landscape around the following — the main "
+                    @"threads, viewpoints and directions, rather than one narrow answer."],
+        [APGlyphModulation modulationWithGlyph:@"🏛️"
+            meaning:@"the factual record: established facts, dates, names and their sources, "
+                    @"without interpretation."
+            arguments:@{ @"depth" : @"quick" }
+            framing:@"Report the established factual record on the following — verifiable facts, "
+                    @"dates, names and figures with their sources. Leave out speculation and "
+                    @"interpretation."],
+    ]];
+}
+
+/// The system turn for a persona: the persona text, plus the Eye note when the session
+/// has the syntax. The archived persona text stays the persona alone.
+- (NSString *)systemTextForPersona:(NSString *)persona {
+    APGlyphCallSyntax * eye = self.session.glyphCallSyntax;
+    if (!eye) return persona;
+    return [NSString stringWithFormat:@"%@\n\n%@\n", persona, eye.promptNote];
 }
 
 static NSError * apToolError(NSString * text) {
@@ -1085,7 +1177,28 @@ static NSError * apToolError(NSString * text) {
     [self setBusy:NO status:@"Context is nearly full — consider restarting the conversation."];
 }
 
-// Tool activity renders from the tool-call DELTA (appendDelta:), in stream order; the
-// informational didInvokeTool callback is not needed here.
+// Tool activity renders from the tool-call DELTA (appendDelta:), in stream order — but
+// that delta arrives when the call is OVER, and a research call runs for minutes with
+// nothing streaming. The status line says so while it runs. (shouldInvokeTool arrives on
+// the engine thread, just before the tool is invoked; didInvokeTool on the main queue.)
+- (BOOL)session:(APSession *)session shouldInvokeTool:(id<APTool>)tool
+      arguments:(NSDictionary<NSString *, id> *)arguments {
+    if ([tool.name isEqualToString:APAnthropicResearchToolName]) {
+        BOOL thorough = [arguments[@"depth"] isEqual:@"thorough"];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (self.currentTask)
+                [self setBusy:YES status:thorough
+                    ? @"👁️ Isolde is looking outward — Claude is researching (thorough: this can take a few minutes)…"
+                    : @"👁️ Isolde is looking outward — Claude is researching…"];
+        });
+    }
+    return YES;
+}
+
+- (void)session:(APSession *)session didInvokeTool:(NSString *)toolName
+      arguments:(NSDictionary<NSString *, id> *)arguments result:(NSString *)result {
+    if ([toolName isEqualToString:APAnthropicResearchToolName] && self.currentTask)
+        [self setBusy:YES status:@"Isolde is thinking…"];
+}
 
 @end

@@ -16,6 +16,7 @@
 #import "APResponseInternal.h"
 #import "APError.h"
 #import "APGemmaToolGrammar.h"
+#import "APGlyphCall.h"
 #import <CommonCrypto/CommonDigest.h>
 
 #include "ESKVCache.h"
@@ -403,14 +404,45 @@ static std::string apSnapshotFingerprint(APModel * model, const std::vector<int>
     // <|tool_response>response:NAME{…}<tool_response|> is spliced with the model turn
     // still open — exactly the gated CLI --tool-result pattern — then decoding resumes
     // within this same respond lifetime.
+    //
+    // Glyph calls (APGlyphCall.h): with a glyphCallSyntax set, the ANSWER text runs through
+    // a scanner that withholds a line while it can still become `trigger modulation [intent]`.
+    // A completed line is a call to the syntax's tool: the turn pauses the same way, and the
+    // tool_response is spliced after the line (the model wrote plain text, so there is no
+    // <tool_call|> to close). Thought text is never scanned.
     NSArray<id<APTool>> * activeTools = [self toolsSortedByName];
     APTurnRecorder * recorder = [[APTurnRecorder alloc] initWithSession:self deltaHandler:deltaHandler];
+    APGlyphCallSyntax * glyphSyntax = self.glyphCallSyntax;
+    APGlyphCallScanner * glyphScanner =
+        glyphSyntax ? [[APGlyphCallScanner alloc] initWithSyntax:glyphSyntax] : nil;
+    NSDictionary<NSString *, id> * pendingGlyphArgs = nil;    // a glyph call waiting to dispatch
+    NSMutableArray<APGlyphScanEvent *> * glyphDeferred = [NSMutableArray array];   // what followed it
+    int toolRounds = 0;
 
     std::string decoded;
     size_t emitted = 0;
     bool inThought = false, thoughtLabelPending = false, answerLeadPending = false;
     bool inToolCall = false, sawToolCallClose = false;
     APFinishReason reason = APFinishReasonMaxTokens;
+    // Scanner output, in order. Once a call is pending, whatever followed it in the same
+    // delta waits until the call has run (it is replayed after the response splice). Past
+    // the tool-round cap a call line is released as the prose it was written as.
+    auto emitScan = [&](NSArray<APGlyphScanEvent *> * events, NSInteger tokens) {
+        for (APGlyphScanEvent * e in events) {
+            if (pendingGlyphArgs) { [glyphDeferred addObject:e]; continue; }
+            NSString * text = e.text;
+            if (e.isCall) {
+                if (toolRounds < APSessionMaxToolRounds) {
+                    pendingGlyphArgs = [glyphSyntax argumentsForGlyph:e.glyph intent:e.intent];
+                    continue;
+                }
+                text = [NSString stringWithFormat:@"%@ %@ [%@]\n", glyphSyntax.trigger, e.glyph, e.intent];
+            }
+            if (text.length == 0) continue;
+            [recorder emit:[[APResponseDelta alloc] initWithText:text tokenCount:tokens isThought:NO]];
+            tokens = 0;
+        }
+    };
     auto emitDeltas = [&](NSInteger tokens) {
         decoded = tok->decode(out, /*skipSpecial=*/true);
         size_t safe = apCompleteUTF8PrefixLength(decoded);
@@ -434,13 +466,19 @@ static std::string apSnapshotFingerprint(APModel * model, const std::vector<int>
         NSString * text = [[NSString alloc] initWithBytes:chunk.data() length:chunk.size()
                                                  encoding:NSUTF8StringEncoding];
         if (text.length == 0) return;
+        if (glyphScanner && !inThought) { emitScan([glyphScanner feed:text], tokens); return; }
         [recorder emit:[[APResponseDelta alloc] initWithText:text tokenCount:tokens
                                                    isThought:inThought]];
     };
+    // Answer text is interrupted (a channel or a tool call opens) or over: a withheld
+    // line that never became a call is prose after all.
+    auto flushGlyph = [&]() {
+        if (glyphScanner) emitScan([glyphScanner flush], 0);
+    };
     auto noteToken = [&](int tokId) {
-        if (tokId == T.channelOpen)    { emitDeltas(0); inThought = true;  thoughtLabelPending = true; }
+        if (tokId == T.channelOpen)    { emitDeltas(0); flushGlyph(); inThought = true;  thoughtLabelPending = true; }
         if (tokId == T.channelClose)   { emitDeltas(0); inThought = false; answerLeadPending = true; }
-        if (tokId == T.toolCallOpen)   { emitDeltas(0); inToolCall = true; }
+        if (tokId == T.toolCallOpen)   { emitDeltas(0); flushGlyph(); inToolCall = true; }
         if (tokId == T.toolCallClose)  { emitDeltas(0); inToolCall = false; sawToolCallClose = true; }
     };
     noteToken(next);
@@ -448,13 +486,18 @@ static std::string apSnapshotFingerprint(APModel * model, const std::vector<int>
     progress.completedUnitCount = 1;
 
     NSDate * tDecode = [NSDate date];
-    int toolRounds = 0;
+    // A call is waiting: a grammar call just closed, or a glyph line just completed. (A
+    // glyph line can complete on the very token that ends the turn; the call still runs.)
+    auto callPending = [&]() {
+        return ((sawToolCallClose && activeTools.count) || pendingGlyphArgs != nil)
+               && toolRounds < APSessionMaxToolRounds;
+    };
     while (true) {
         // ---- sample until end-of-turn / budget / cancel / a completed tool call ----
         while ((int) out.size() < sc.maxNewTokens) {
-            if (next == sc.eosTokenId) { reason = APFinishReasonEndOfTurn; break; }
+            if (next == sc.eosTokenId && !pendingGlyphArgs) { reason = APFinishReasonEndOfTurn; break; }
             if ([task isCancelled])    { reason = APFinishReasonCancelled;  break; }
-            if (sawToolCallClose && activeTools.count && toolRounds < APSessionMaxToolRounds) break;
+            if (callPending()) break;
             ll = lm->lastLogits({next}, _cache.get(), _pos);
             mx::eval(ll);
             @synchronized(self) { _pos += 1; }
@@ -464,43 +507,74 @@ static std::string apSnapshotFingerprint(APModel * model, const std::vector<int>
             noteToken(next);
             emitDeltas(1);
         }
-        if (reason != APFinishReasonCancelled && next == sc.eosTokenId)
+        if (reason != APFinishReasonCancelled && next == sc.eosTokenId && !pendingGlyphArgs)
             reason = APFinishReasonEndOfTurn;   // eos sampled on the final permitted step
 
-        if (!(sawToolCallClose && activeTools.count && toolRounds < APSessionMaxToolRounds) ||
+        if (!callPending() ||
             reason == APFinishReasonEndOfTurn || reason == APFinishReasonCancelled) break;
+        const BOOL glyphRound = pendingGlyphArgs != nil;
         sawToolCallClose = false;
         toolRounds += 1;
 
-        // ---- dispatch the call (the LAST parsed call is this round's) ----
-        es::ESParsedResponse midParse = chat->parse(out);
-        if (midParse.toolCalls.empty()) continue;        // defensive: nothing to dispatch
-        const es::ESToolCall & call = midParse.toolCalls.back();
-        NSString * callName = @(call.name.c_str()) ?: @"";
-        NSDictionary * args = [APGemmaToolGrammar parseArguments:@(call.args.c_str()) ?: @""];
+        // ---- dispatch the call ----
         // Veto → invoke → notify in the base; the invoke blocks THIS engine thread until
         // the tool's completion fires (other sessions on the model wait — documented).
-        APToolOutcome * outcome = [self dispatchToolNamed:callName arguments:args
-                                                    among:activeTools recorder:recorder];
+        std::string respName;
+        APToolOutcome * outcome = nil;
+        if (glyphRound) {
+            NSDictionary * args = pendingGlyphArgs;
+            pendingGlyphArgs = nil;
+            id<APTool> tool = glyphSyntax.tool;
+            respName = std::string(tool.name.UTF8String);
+            outcome = [self dispatchToolNamed:tool.name arguments:args
+                                        among:@[ tool ] recorder:recorder];
+        } else {                                         // the LAST parsed call is this round's
+            es::ESParsedResponse midParse = chat->parse(out);
+            if (midParse.toolCalls.empty()) continue;    // defensive: nothing to dispatch
+            const es::ESToolCall & call = midParse.toolCalls.back();
+            respName = call.name;
+            NSString * callName = @(call.name.c_str()) ?: @"";
+            NSDictionary * args = [APGemmaToolGrammar parseArguments:@(call.args.c_str()) ?: @""];
+            outcome = [self dispatchToolNamed:callName arguments:args
+                                        among:activeTools recorder:recorder];
+        }
         NSString * body = apToolResponseBody(outcome);
 
-        // ---- splice: pending <tool_call|> + <|tool_response>response:NAME{…}<tool_response|>,
-        // model turn stays OPEN; the returned logits continue the turn.
+        // ---- splice: the pending token + <|tool_response>response:NAME{…}<tool_response|>,
+        // model turn stays OPEN; the returned logits continue the turn. The pending token is
+        // the un-cached <tool_call|> (grammar call) or the token that completed the glyph
+        // line; a glyph line completed by the end-of-turn token drops that token instead —
+        // the turn goes on.
         std::vector<int> splice;
-        splice.push_back(next);                          // the un-cached <tool_call|>
+        if (glyphRound && next == sc.eosTokenId) out.pop_back();
+        else splice.push_back(next);
         splice.push_back(T.toolRespOpen);
-        std::vector<int> respIds = chat->encodeQuoted("response:" + call.name +
+        std::vector<int> respIds = chat->encodeQuoted("response:" + respName +
                                                       "{" + std::string(body.UTF8String) + "}");
         splice.insert(splice.end(), respIds.begin(), respIds.end());
         splice.push_back(T.toolRespClose);
         ll = lm->lastLogits(splice, _cache.get(), _pos);
         mx::eval(ll);
         @synchronized(self) { _pos += (int) splice.size(); }
+        answerLeadPending = true;                        // trim newline after the response
+        if (glyphScanner) {                              // the answer resumes at a line start
+            NSArray<APGlyphScanEvent *> * deferred = [glyphDeferred copy];
+            [glyphDeferred removeAllObjects];
+            emitScan(deferred, 0);
+            flushGlyph();
+        }
         next = sampler.sample(ll);
         out.push_back(next);
-        answerLeadPending = true;                        // trim newline after the response
         noteToken(next);
         emitDeltas(1);
+    }
+    if (glyphScanner) {                                  // the turn is over: release what is held
+        NSArray<APGlyphScanEvent *> * deferred = [glyphDeferred copy];
+        [glyphDeferred removeAllObjects];
+        pendingGlyphArgs = nil;                          // cancelled before it could run
+        emitScan(deferred, 0);
+        flushGlyph();
+        pendingGlyphArgs = nil;
     }
     NSTimeInterval decodeS = -[tDecode timeIntervalSinceNow];
 

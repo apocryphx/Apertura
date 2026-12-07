@@ -40,7 +40,7 @@ COMMON=(-arch arm64 -isysroot "$SDK" -miphoneos-version-min=$MIN_IOS -O2 -fobjc-
 KIT=(APContent.m APError.m APGenerationOptions.m APMessage.m APModel.mm APModelConfiguration.m
      APResponse.m APLocalSession.mm APSession.m ESTokenizer.mm ESChatTemplate.mm APSelectorTool.m
      APGoogleSession.m APImageTranscoding.m APCheckpointStore.mm APLocalSession+Checkpointing.mm
-     APGemmaToolGrammar.m)
+     APGemmaToolGrammar.m APGlyphCall.m)
 SRCS=("$ROOT"/aptransformer/*.mm "${KIT[@]/#/$ROOT/AperturaKit/}"
       "$OCT"/*.m "$OCT"/Internal/*.m "$OCT"/Vendor/yyjson/yyjson.c "$ROOT"/AperturaResearch/main.mm)
 

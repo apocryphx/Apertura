@@ -69,6 +69,7 @@
 		69C85EEF17D1E9C53B2DCD4A /* ESChatTemplate.mm in Sources */ = {isa = PBXBuildFile; fileRef = 1A6749F3C35B43D4513F4201 /* ESChatTemplate.mm */; };
 		6F91D11CC7505769F38F4901 /* ESUnifiedVisionEmbedder.mm in Sources */ = {isa = PBXBuildFile; fileRef = A08B880D25E5FB9F9C824B53 /* ESUnifiedVisionEmbedder.mm */; };
 		6FD3F1FCF2B1D4EB01A5956D /* APGemmaToolGrammar.m in Sources */ = {isa = PBXBuildFile; fileRef = 5646407874CA243B379E20DA /* APGemmaToolGrammar.m */; };
+		6FD3F1FCF2B1D4EB01A5956E /* APGlyphCall.m in Sources */ = {isa = PBXBuildFile; fileRef = 5646407874CA243B379E20DB /* APGlyphCall.m */; };
 		7028ACC8D49E72AA1774EB6C /* ESVisionEncoderLayer.mm in Sources */ = {isa = PBXBuildFile; fileRef = 7D16A2A39A22ABFC99D69D25 /* ESVisionEncoderLayer.mm */; };
 		72D81BEEFE53DF9E682BC13C /* ESMLPBlock.mm in Sources */ = {isa = PBXBuildFile; fileRef = 7FE4C5ED7BFB48290208416F /* ESMLPBlock.mm */; };
 		732CBE2C89B4FA76CCE56C15 /* APMessage.m in Sources */ = {isa = PBXBuildFile; fileRef = 19DFF2C6783DAC1F610F9580 /* APMessage.m */; };
@@ -339,6 +340,7 @@
 		549ECB5705DE0182ED5483F4 /* ESSampler.mm */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.cpp.objcpp; name = ESSampler.mm; path = aptransformer/ESSampler.mm; sourceTree = "<group>"; };
 		560390759CFC9D7947C63A1B /* MCPEngineHost.m */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.c.objc; name = MCPEngineHost.m; path = AperturaMCP/MCPEngineHost.m; sourceTree = "<group>"; };
 		5646407874CA243B379E20DA /* APGemmaToolGrammar.m */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.c.objc; name = APGemmaToolGrammar.m; path = AperturaKit/APGemmaToolGrammar.m; sourceTree = "<group>"; };
+		5646407874CA243B379E20DB /* APGlyphCall.m */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.c.objc; name = APGlyphCall.m; path = AperturaKit/APGlyphCall.m; sourceTree = "<group>"; };
 		573225D1C1DF9BA1A08DD5FB /* OCTByteEncoder.m */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.c.objc; name = OCTByteEncoder.m; path = ../ObjCTokenizer/ObjCTokenizer/OCTByteEncoder.m; sourceTree = "<group>"; };
 		57B0B05A533A927D306722FF /* OCTStringHelpers.m */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.c.objc; name = OCTStringHelpers.m; path = ../ObjCTokenizer/ObjCTokenizer/Internal/OCTStringHelpers.m; sourceTree = "<group>"; };
 		5AA8465427A495B8DD35A3A6 /* AperturaResearch */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = text; path = AperturaResearch; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -449,11 +451,13 @@
 		152C719530103E560092D0CA /* Exceptions for "AperturaKit" folder in "AperturaKit" target */ = {
 			isa = PBXFileSystemSynchronizedBuildFileExceptionSet;
 			publicHeaders = (
+				APAnthropicResearchTool.h,
 				APContent.h,
 				APError.h,
 				AperturaKit.h,
 				APFileStore.h,
 				APGenerationOptions.h,
+				APGlyphCall.h,
 				APGoogleSession.h,
 				APLocalSession.h,
 				APMessage.h,
@@ -888,6 +892,7 @@
 				2DB6FDCB3F8B7CD2851C841B /* APCheckpointStore.mm */,
 				ACDB98BAE785E1F8A2D44DF0 /* APLocalSession+Checkpointing.mm */,
 				5646407874CA243B379E20DA /* APGemmaToolGrammar.m */,
+				5646407874CA243B379E20DB /* APGlyphCall.m */,
 			);
 			name = "AperturaKit-cli";
 			sourceTree = "<group>";
@@ -1546,6 +1551,7 @@
 				E77A21B6744516BB718EAF43 /* APCheckpointStore.mm in Sources */,
 				2AB6151812A5320E0478A44A /* APLocalSession+Checkpointing.mm in Sources */,
 				6FD3F1FCF2B1D4EB01A5956D /* APGemmaToolGrammar.m in Sources */,
+				6FD3F1FCF2B1D4EB01A5956E /* APGlyphCall.m in Sources */,
 			);
 		};
 /* End PBXSourcesBuildPhase section */
