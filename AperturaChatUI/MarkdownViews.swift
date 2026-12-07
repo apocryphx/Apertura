@@ -132,7 +132,12 @@ struct CodeBlockView: View {
                     .padding(12)
             }
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
         .background(Color(nsColor: .quaternarySystemFill), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .overlay(alignment: .topTrailing) {
+            CopyButton(text: snippet.code, help: "Copy code")
+                .padding(5)
+        }
     }
 }
 

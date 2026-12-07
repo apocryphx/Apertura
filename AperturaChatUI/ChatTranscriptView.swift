@@ -139,7 +139,12 @@ struct TurnView: View {
         case .user:
             HStack(spacing: 0) {
                 Spacer(minLength: 80)
-                UserBubble(turn: turn, expansion: expansion)
+                VStack(alignment: .trailing, spacing: 4) {
+                    UserBubble(turn: turn, expansion: expansion)
+                    if let text = turn.copyText {
+                        CopyButton(text: text, help: "Copy message")
+                    }
+                }
             }
         case .assistant:
             AssistantTurnView(turn: turn, expansion: expansion)
@@ -180,13 +185,36 @@ private struct AssistantTurnView: View {
                     .controlSize(.small)
             }
             TurnBlocks(turn: turn, expansion: expansion)
-            if let line = Formatting.statsLine(turn.stats, modelIdentifier: turn.modelIdentifier) {
-                Text(line)
-                    .font(.caption2)
-                    .foregroundStyle(.tertiary)
+            let line = Formatting.statsLine(turn.stats, modelIdentifier: turn.modelIdentifier)
+            let copyText = turn.copyText
+            if line != nil || copyText != nil {
+                HStack(alignment: .center, spacing: 8) {
+                    if let copyText {
+                        CopyButton(text: copyText, help: "Copy message")
+                    }
+                    if let line {
+                        Text(line)
+                            .font(.caption2)
+                            .foregroundStyle(.tertiary)
+                    }
+                }
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+extension TranscriptTurn {
+    /// What the turn's copy button puts on the pasteboard: the Markdown source of its text
+    /// blocks (reasoning, tool calls and attachments left out). nil while the turn streams
+    /// or when it holds no text.
+    var copyText: String? {
+        guard !isStreaming else { return nil }
+        let text = blocks
+            .compactMap { ($0 as? APTextBlock)?.document.source }
+            .joined(separator: "\n\n")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return text.isEmpty ? nil : text
     }
 }
 

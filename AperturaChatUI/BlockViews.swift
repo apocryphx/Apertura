@@ -239,6 +239,40 @@ struct ImageBlockView: View {
     }
 }
 
+// MARK: - Copy
+
+/// A small icon that puts `text` on the general pasteboard; shows a checkmark briefly
+/// after a click.
+struct CopyButton: View {
+    let text: String
+    var help = "Copy"
+
+    @State private var copied = false
+
+    var body: some View {
+        Button {
+            let pasteboard = NSPasteboard.general
+            pasteboard.clearContents()
+            pasteboard.setString(text, forType: .string)
+            copied = true
+        } label: {
+            Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                .font(.caption)
+                .foregroundStyle(copied ? .secondary : .tertiary)
+                .frame(width: 18, height: 18)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(help)
+        .accessibilityLabel(help)
+        .task(id: copied) {
+            guard copied else { return }
+            try? await Task.sleep(for: .seconds(1.5))
+            copied = false
+        }
+    }
+}
+
 // MARK: - Attachment
 
 struct AttachmentChipView: View {
