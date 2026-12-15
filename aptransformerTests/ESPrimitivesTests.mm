@@ -14,6 +14,10 @@
 #include "ESLinear.h"
 #include "ESRouter.h"
 #include "ESWeightLoader.h"
+#include "ESSampler.h"
+#include "ESDecodeAttn.h"
+#include "ESKVCache.h"
+#include "ESMemoryBank.h"
 #include "mlx/random.h"
 #import <Foundation/Foundation.h>
 
@@ -434,6 +438,200 @@ static float maxAbsDiff(const mx::array & a, const mx::array & b) {
         XCTAssertLessThan(maxAbsDiff(linDisk.forward(x), linRef.forward(x)), 0.05f,
                           @"lattice Q4 matmul should match bf16 on identical weights to accumulation noise");
         [fm removeItemAtPath:base error:nil];
+    }
+}
+
+- (void)testSamplerPerInstanceSeedReproducibility {
+    // Non-greedy sampling with equal seeds must produce identical draws across separate instances
+    // (regression test for the old global static RNG state).
+    std::vector<float> lv(64, 0.0f);
+    for (int i = 0; i < 64; ++i) lv[i] = 0.1f * (float) (i % 7);
+    mx::array logits(lv.data(), {64}, mx::float32);
+
+    es::ESSamplingConfig c1; c1.greedy = false; c1.temperature = 1.0f; c1.topK = 32; c1.topP = 0.95f; c1.seed = 42;
+    es::ESSamplingConfig c2 = c1;
+    es::ESSamplingConfig c3 = c1; c3.seed = 9999;
+
+    es::ESSampler s1(c1), s2(c2), s3(c3);
+    std::vector<int> d1, d2, d3;
+    for (int i = 0; i < 16; ++i) {
+        d1.push_back(s1.sample(logits));
+        d2.push_back(s2.sample(logits));
+        d3.push_back(s3.sample(logits));
+    }
+    XCTAssertEqual(d1, d2, @"samplers with identical seeds must draw identical sequences");
+    XCTAssertNotEqual(d1, d3, @"samplers with distinct seeds should diverge");
+}
+
+- (void)testDecodeAttnWithMemoryMatchesOpsReference {
+    // Gemma-4 31B global layer geometry: 4 KV heads, 32 Q heads (8:1 GQA), headDim 512, 0.25 p-RoPE.
+    const int numKV = 4, numQ = 32, hd = 512, L = 37, pitch = 64, M = 29, numStones = 3;
+    const float eps = 1e-6f;
+
+    mx::random::seed(1234);
+    // Realistic q magnitude (~0.15 std -> dot products in ~[-12, 12], matching real QK-normed heads).
+    mx::array q    = mx::astype(mx::multiply(mx::random::normal({numQ, hd}, mx::float32), mx::array(0.15f)),
+                                mx::bfloat16);
+    mx::array raw  = mx::astype(mx::random::normal({numKV, pitch, hd}, mx::float32), mx::bfloat16);
+    mx::array mraw = mx::astype(mx::random::normal({numKV, M, hd}, mx::float32), mx::bfloat16);
+    mx::array kw   = mx::astype(mx::add(mx::array(1.0f),
+                                        mx::multiply(mx::random::normal({hd}, mx::float32), mx::array(0.1f))),
+                                mx::bfloat16);
+    mx::eval(q, raw, mraw, kw);
+
+    // 3 stones: stone 0 (NoPE, beta=0), stone 1 (virtual pos 100..109, beta=-1.5), stone 2 (NoPE, beta=-4.0)
+    std::vector<int32_t> posV(M), stoneV(M);
+    std::vector<float>   betaV(M);
+    for (int i = 0; i < M; ++i) {
+        if (i < 10)      { stoneV[i] = 0; posV[i] = -1;        betaV[i] = 0.0f;  }
+        else if (i < 20) { stoneV[i] = 1; posV[i] = 100 + i;   betaV[i] = -1.5f; }
+        else             { stoneV[i] = 2; posV[i] = -1;        betaV[i] = -4.0f; }
+    }
+    mx::array mpos(posV.data(), {M}, mx::int32);
+    mx::array mbeta(betaV.data(), {M}, mx::float32);
+    mx::array mstone(stoneV.data(), {M}, mx::int32);
+
+    es::ESRotaryEmbedding rot(hd, 1000000.0f, 0.25f, mx::bfloat16);
+    const std::vector<float> & invF = rot.invFreq();
+
+    // 1. Run fused bf16 live + memory kernel.
+    auto res = es::esDecodeAttnGlobalWithMemory(q, raw, L, pitch, mraw, mpos, mbeta, mstone,
+                                                numStones, kw, eps, invF);
+    mx::eval(res.out, res.stoneMass, res.liveMass);
+
+    // 2. Independent ops reference (exact f32 softmax over [mem, live]).
+    auto reconstruct = [&](const mx::array & buf, const std::vector<int32_t> & pvec) {
+        const int n = (int) pvec.size();
+        es::ESRMSNorm kn(kw, eps, false), vn(eps, false);
+        mx::array K = kn.forward(buf);
+        mx::array V = vn.forward(buf);
+        std::vector<float> pf(n);
+        for (int i = 0; i < n; ++i) pf[i] = pvec[i] < 0 ? 0.0f : (float) pvec[i];
+        mx::array freqs = mx::matmul(mx::array(pf.data(), {n, 1}, mx::float32),
+                                     mx::array(invF.data(), {1, hd / 2}, mx::float32));
+        mx::array emb = mx::concatenate({freqs, freqs}, -1);
+        mx::array isNoPE = mx::reshape(mx::less(mx::array(pvec.data(), {n}, mx::int32), mx::array(0, mx::int32)),
+                                       {n, 1});
+        mx::array c = mx::expand_dims(mx::astype(mx::where(isNoPE, mx::array(1.0f), mx::cos(emb)), mx::bfloat16), 0);
+        mx::array s = mx::expand_dims(mx::astype(mx::where(isNoPE, mx::array(0.0f), mx::sin(emb)), mx::bfloat16), 0);
+        K = mx::add(mx::multiply(K, c), mx::multiply(es::rotateHalf(K), s));
+        return std::make_pair(K, V);
+    };
+    std::vector<int32_t> livePos(L);
+    for (int i = 0; i < L; ++i) livePos[i] = i;
+    auto liveKV = reconstruct(mx::slice(raw, {0, 0, 0}, {numKV, L, hd}), livePos);
+    auto memKV  = reconstruct(mraw, posV);
+    mx::array Kall = es::repeatKV(mx::concatenate({memKV.first, liveKV.first}, 1), 8);   // [32, M+L, 512]
+    mx::array Vall = es::repeatKV(mx::concatenate({memKV.second, liveKV.second}, 1), 8);
+    mx::array q3 = mx::reshape(mx::astype(q, mx::float32), {numQ, 1, hd});
+    mx::array scores = mx::squeeze(mx::matmul(q3, mx::swapaxes(mx::astype(Kall, mx::float32), -1, -2)), 1); // [32, M+L]
+    std::vector<float> fullBias(M + L, 0.0f);
+    for (int i = 0; i < M; ++i) fullBias[i] = betaV[i];
+    scores = mx::add(scores, mx::reshape(mx::array(fullBias.data(), {M + L}, mx::float32), {1, M + L}));
+    mx::array probs = mx::softmax(scores, -1, /*precise=*/true);  // [32, M+L] f32
+    mx::array refOut = mx::squeeze(mx::matmul(mx::expand_dims(probs, 1), mx::astype(Vall, mx::float32)), 1);
+    mx::eval(probs, refOut);
+
+    XCTAssertLessThan(maxAbsDiff(res.out, refOut), 2.5e-2f,
+                      @"fused decode+memory kernel must match ops reference to bf16 floor");
+
+    // Verify per-stone + live attention mass normalization and exactness.
+    const float * sm = res.stoneMass.data<float>();
+    const float * lm = res.liveMass.data<float>();
+    const float * pp = probs.data<float>();
+    for (int h = 0; h < numQ; ++h) {
+        float sumMass = lm[h];
+        float refStone[3] = {0, 0, 0};
+        for (int i = 0; i < M; ++i) refStone[stoneV[i]] += pp[h * (M + L) + i];
+        float refLive = 0.0f;
+        for (int i = 0; i < L; ++i) refLive += pp[h * (M + L) + M + i];
+        for (int k = 0; k < numStones; ++k) {
+            sumMass += sm[h * numStones + k];
+            XCTAssertLessThan(std::fabs(sm[h * numStones + k] - refStone[k]), 5e-3f,
+                              @"stone %d mass mismatch on head %d", k, h);
+        }
+        XCTAssertLessThan(std::fabs(lm[h] - refLive), 5e-3f, @"live mass mismatch on head %d", h);
+        XCTAssertLessThan(std::fabs(sumMass - 1.0f), 1e-4f, @"total mass must sum to 1 on head %d", h);
+    }
+
+    // 3. Strongly negative beta (-100) must suppress memory completely and match plain esDecodeAttnGlobal.
+    std::vector<float> deadBeta(M, -100.0f);
+    mx::array mbetaDead(deadBeta.data(), {M}, mx::float32);
+    auto resDead = es::esDecodeAttnGlobalWithMemory(q, raw, L, pitch, mraw, mpos, mbetaDead, mstone,
+                                                    numStones, kw, eps, invF);
+    mx::array plain = es::esDecodeAttnGlobal(q, raw, L, pitch, kw, eps, invF);
+    mx::eval(resDead.out, resDead.liveMass, plain);
+    XCTAssertLessThan(maxAbsDiff(resDead.out, plain), 1e-2f,
+                      @"fully suppressed memory (beta=-100) must match no-memory decode kernel");
+    XCTAssertGreaterThan(resDead.liveMass.data<float>()[0], 0.9999f);
+
+    // 4. Q8 live cache + memory kernel must match the dequantized-Q8 ops reference to bf16 floor.
+    auto qsb = es::ESKVCache::quantizeRawRows(raw);
+    mx::eval(qsb[0], qsb[1], qsb[2]);
+    mx::array rawDeq = mx::astype(
+        mx::add(mx::multiply(mx::astype(qsb[0], mx::float32), qsb[1]), qsb[2]), mx::bfloat16);
+    auto liveQ8KV = reconstruct(mx::slice(rawDeq, {0, 0, 0}, {numKV, L, hd}), livePos);
+    mx::array KallQ8 = es::repeatKV(mx::concatenate({memKV.first, liveQ8KV.first}, 1), 8);
+    mx::array VallQ8 = es::repeatKV(mx::concatenate({memKV.second, liveQ8KV.second}, 1), 8);
+    mx::array scQ8 = mx::squeeze(mx::matmul(q3, mx::swapaxes(mx::astype(KallQ8, mx::float32), -1, -2)), 1);
+    scQ8 = mx::add(scQ8, mx::reshape(mx::array(fullBias.data(), {M + L}, mx::float32), {1, M + L}));
+    mx::array prQ8 = mx::softmax(scQ8, -1, /*precise=*/true);
+    mx::array refQ8Out = mx::squeeze(mx::matmul(mx::expand_dims(prQ8, 1), mx::astype(VallQ8, mx::float32)), 1);
+
+    auto resQ8 = es::esDecodeAttnGlobalQ8WithMemory(q, qsb[0], qsb[1], qsb[2], L, pitch,
+                                                    mraw, mpos, mbeta, mstone, numStones, kw, eps, invF);
+    mx::eval(resQ8.out, resQ8.stoneMass, resQ8.liveMass, refQ8Out);
+    XCTAssertLessThan(maxAbsDiff(resQ8.out, refQ8Out), 2.5e-2f,
+                      @"Q8 live + memory kernel must match dequantized-Q8 ops reference to bf16 floor");
+    float sumQ8 = resQ8.liveMass.data<float>()[0];
+    for (int k = 0; k < numStones; ++k) sumQ8 += resQ8.stoneMass.data<float>()[k];
+    XCTAssertLessThan(std::fabs(sumQ8 - 1.0f), 1e-4f);
+}
+
+- (void)testMemoryBankBedrockSplitPersistenceAndTelemetry {
+    @autoreleasepool {
+        es::ESMemoryBank bank;
+        mx::array tA = mx::astype(mx::random::normal({4, 6, 512}, mx::float32), mx::bfloat16);
+        mx::array tB = mx::astype(mx::random::normal({4, 8, 512}, mx::float32), mx::bfloat16);
+        mx::eval(tA, tB);
+
+        es::ESMemoryStone sA; sA.id = "vow"; sA.title = "Core Vow"; sA.pinned = true;  sA.beta = 0.0f;  sA.numTokens = 6; sA.encodedOffset = 100; sA.kRawByLayer.emplace(5, tA);
+        es::ESMemoryStone sB; sB.id = "pal"; sB.title = "Palimpsest"; sB.pinned = false; sB.beta = -2.0f; sB.numTokens = 8; sB.encodedOffset = 100; sB.kRawByLayer.emplace(5, tB);
+        bank.addStone(sA);
+        bank.addStone(sB);
+
+        // Bedrock split: only pinned stones active by default; unpinned silent until summoned.
+        XCTAssertTrue(bank.hasActiveMemory());
+        XCTAssertEqual(bank.activeStoneCount(), 1);
+        XCTAssertEqual(bank.activeTokenCount(), 6);
+        XCTAssertTrue(bank.summon("pal"));
+        XCTAssertEqual(bank.activeStoneCount(), 2);
+        XCTAssertEqual(bank.activeTokenCount(), 14);
+        bank.clearSummoned();
+        XCTAssertEqual(bank.activeStoneCount(), 1);
+
+        // Atomic safetensors round-trip.
+        NSString * tmp = [NSTemporaryDirectory() stringByAppendingPathComponent:
+                          [NSString stringWithFormat:@"apertura-membank-%@.safetensors", [[NSUUID UUID] UUIDString]]];
+        std::string err;
+        XCTAssertTrue(bank.save([tmp UTF8String], &err), @"save failed: %s", err.c_str());
+        es::ESMemoryBank loaded = es::ESMemoryBank::load([tmp UTF8String]);
+        XCTAssertEqual(loaded.stones().size(), (size_t) 2);
+        XCTAssertEqual(loaded.activeStoneCount(), 1);
+        XCTAssertNotEqual(loaded.findStone("pal"), nullptr);
+        XCTAssertEqualWithAccuracy(loaded.findStone("pal")->beta, -2.0f, 1e-6f);
+        XCTAssertEqual(maxAbsDiff(loaded.findStone("vow")->kRawByLayer.at(5), tA), 0.0f);
+
+        // Lazy telemetry accumulation & snapshot.
+        float smV[1] = {0.25f};
+        loaded.recordLayerMassLazy(5, mx::array(smV, {1}, mx::float32), mx::array(0.75f, mx::float32));
+        auto tel = loaded.telemetrySnapshot();
+        XCTAssertEqual(tel.byLayer.size(), (size_t) 1);
+        XCTAssertEqual(tel.byLayer[0].steps, 1);
+        XCTAssertEqualWithAccuracy(tel.byLayer[0].stoneMassSum[0], 0.25f, 1e-5f);
+        XCTAssertEqualWithAccuracy(tel.byLayer[0].liveMassSum, 0.75f, 1e-5f);
+
+        [[NSFileManager defaultManager] removeItemAtPath:tmp error:nil];
     }
 }
 

@@ -21,6 +21,7 @@
 //  serialization of generation across sessions sharing a model.
 @interface APEngineRunner : NSObject
 - (void)perform:(dispatch_block_t)block;
+- (void)shutdown;
 @end
 
 @implementation APEngineRunner {
@@ -64,10 +65,26 @@
     [_cond signal];
     [_cond unlock];
 }
+- (void)shutdown {
+    [_cond lock];
+    _stop = YES;
+    [_cond broadcast];
+    [_cond unlock];
+}
 - (void)dealloc {
-    [_cond lock]; _stop = YES; [_cond broadcast]; [_cond unlock];
+    [self shutdown];
 }
 @end
+
+namespace {
+struct APModelTeardown {
+    std::unique_ptr<es::ESWeightLoader>          weights;
+    std::unique_ptr<es::ESGemma4TextForCausalLM> lm;
+    std::unique_ptr<es::ESGemma4VisionModel>     vision;
+    std::unique_ptr<es::ESTokenizer>             tokenizer;
+    std::unique_ptr<es::ESChatTemplate>          chatTemplate;
+};
+}
 
 /// Recursive size of the model's weight payload (safetensors files).
 static unsigned long long apWeightBytesAtURL(NSURL * url) {
@@ -186,6 +203,19 @@ static unsigned long long apWeightBytesAtURL(NSURL * url) {
     _weightBytes = apWeightBytesAtURL(url);
     _prewarmed = NO;
     return self;
+}
+
+- (void)dealloc {
+    APEngineRunner * runner = _runner;
+    if (!runner) return;
+    // Destroy MLX-owning C++ members on the engine thread (which owns their MLX streams),
+    // then signal shutdown so NSThread releases its retain on APEngineRunner and exits.
+    auto * td = new APModelTeardown{
+        std::move(_weights), std::move(_lm), std::move(_vision),
+        std::move(_tokenizer), std::move(_template)
+    };
+    [runner perform:^{ delete td; }];
+    [runner shutdown];
 }
 
 + (nullable instancetype)modelWithContentsOfURL:(NSURL *)url

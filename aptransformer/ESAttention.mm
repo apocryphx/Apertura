@@ -2,8 +2,10 @@
 #include "ESWeightLoader.h"
 #include "ESRotaryEmbedding.h"
 #include "ESDecodeAttn.h"
+#include "ESMemoryBank.h"
 #include "ESOps.h"
 
+#include <stdexcept>
 #include <string>
 
 namespace es {
@@ -146,6 +148,8 @@ mx::array ESAttention::forward(const mx::array & x,
     // The two-call path never wins on speed.
     if (useQuantKV_) return forwardQuantKV(x, cos, sin, maskF32, cache, pastLen);
     if (useRawKV_) return forwardRawKV(x, cos, sin, maskF32, cache, pastLen);
+    if (!isSliding_ && cache && cache->memoryBank() && cache->memoryBank()->hasActiveMemory())
+        throw std::runtime_error("ESAttention: ESMemoryBank requires config.rawKV = true");
     if (fused_) return forwardFused(x, cos, sin, maskF32, cache, pastLen, sharedKV);
 
     const int seq = x.shape(0);
@@ -235,10 +239,24 @@ mx::array ESAttention::forwardRawKV(const mx::array & x, const mx::array & cos, 
 
     mx::array rawView = kRaw;
     int seqK = seq;
+    ESMemoryBank * memBank = cache ? cache->memoryBank() : nullptr;
+    const ESMemoryActiveLayer * memLayer = memBank ? memBank->activeLayer(layerIdx_) : nullptr;
+
     if (useRawQ8_) {
         if (cache) {
             ESKVCache::RawQ8 r = cache->updateRawQ8(layerIdx_, kRaw);
             if (seq == 1) {
+                if (memLayer && memLayer->totalRows > 0) {
+                    auto res = esDecodeAttnGlobalQ8WithMemory(
+                        mx::reshape(q, {numQHeads_, headDim_}),
+                        r.qbuf, r.scbuf, r.bsbuf, r.len, r.pitch,
+                        memLayer->kRaw, memLayer->rowPos, memLayer->rowBeta, memLayer->rowStone,
+                        memLayer->numStones, kNorm_.weight(), rmsEps_, ropeInvFreq_);
+                    if (memBank->telemetryEnabled())
+                        memBank->recordLayerMassLazy(layerIdx_, mx::mean(res.stoneMass, 0),
+                                                     mx::mean(res.liveMass));
+                    return oProj_.forward(mx::reshape(res.out, {1, numQHeads_ * headDim_}));
+                }
                 mx::array O = esDecodeAttnGlobalQ8(mx::reshape(q, {numQHeads_, headDim_}),
                                                    r.qbuf, r.scbuf, r.bsbuf, r.len, r.pitch,
                                                    kNorm_.weight(), rmsEps_, ropeInvFreq_);
@@ -261,6 +279,17 @@ mx::array ESAttention::forwardRawKV(const mx::array & x, const mx::array & cos, 
         seqK = raw.len;
 
         if (seq == 1) {
+            if (memLayer && memLayer->totalRows > 0) {
+                auto res = esDecodeAttnGlobalWithMemory(
+                    mx::reshape(q, {numQHeads_, headDim_}),
+                    raw.buffer, raw.len, raw.pitch,
+                    memLayer->kRaw, memLayer->rowPos, memLayer->rowBeta, memLayer->rowStone,
+                    memLayer->numStones, kNorm_.weight(), rmsEps_, ropeInvFreq_);
+                if (memBank->telemetryEnabled())
+                    memBank->recordLayerMassLazy(layerIdx_, mx::mean(res.stoneMass, 0),
+                                                 mx::mean(res.liveMass));
+                return oProj_.forward(mx::reshape(res.out, {1, numQHeads_ * headDim_}));
+            }
             // Fused decode kernel: streams each cached row once, recomputing K and V in
             // registers. Reads half the bytes of the k/v composite.
             mx::array O = esDecodeAttnGlobal(mx::reshape(q, {numQHeads_, headDim_}),
@@ -289,11 +318,45 @@ mx::array ESAttention::forwardRawKV(const mx::array & x, const mx::array & cos, 
     mx::array s = mx::expand_dims(mx::astype(mx::sin(emb), x.dtype()), 0);
     K = mx::add(mx::multiply(K, c), mx::multiply(rotateHalf(K), s));
 
-    mx::array Q = mx::reshape(q, {1, numQHeads_,  seq,  headDim_});
-    mx::array Kf = mx::reshape(K, {1, numKVHeads_, seqK, headDim_});
-    mx::array Vf = mx::reshape(V, {1, numKVHeads_, seqK, headDim_});
-    mx::array M  = mx::reshape(mx::astype(maskF32, x.dtype()), {1, 1, seq, seqK});
-    mx::array O  = mx::fast::scaled_dot_product_attention(Q, Kf, Vf, scaling_, /*window_size=*/-1, "", M);
+    int totalK = seqK;
+    mx::array effectiveMask = maskF32;
+    if (memLayer && memLayer->totalRows > 0) {
+        // Reconstruct active Palimpsest memory rows with per-row virtual position (pos < 0 => NoPE)
+        // and prepend them to K/V with their per-row salience bias beta as the additive mask.
+        const int M = memLayer->totalRows;
+        mx::array Km = kNorm_.forward(memLayer->kRaw);
+        mx::array Vm = vNorm_.forward(memLayer->kRaw);
+        mx::array clampedPos = mx::maximum(memLayer->rowPos, mx::array(0, mx::int32));
+        mx::array mfreqs = mx::matmul(mx::reshape(mx::astype(clampedPos, mx::float32), {M, 1}),
+                                      mx::array(ropeInvFreq_.data(), {1, half}, mx::float32));
+        mx::array memb = mx::concatenate({mfreqs, mfreqs}, -1);
+        mx::array isNoPE = mx::reshape(mx::less(memLayer->rowPos, mx::array(0, mx::int32)), {M, 1});
+        mx::array cm = mx::expand_dims(
+            mx::astype(mx::where(isNoPE, mx::array(1.0f), mx::cos(memb)), x.dtype()), 0);
+        mx::array sm = mx::expand_dims(
+            mx::astype(mx::where(isNoPE, mx::array(0.0f), mx::sin(memb)), x.dtype()), 0);
+        Km = mx::add(mx::multiply(Km, cm), mx::multiply(rotateHalf(Km), sm));
+
+        K = mx::concatenate({Km, K}, 1);
+        V = mx::concatenate({Vm, V}, 1);
+        mx::array memMask = mx::broadcast_to(mx::reshape(memLayer->rowBeta, {1, M}), {seq, M});
+        mx::array liveMask = (effectiveMask.size() > 0)
+            ? effectiveMask
+            : mx::zeros({seq, seqK}, mx::float32);
+        effectiveMask = mx::concatenate({memMask, liveMask}, 1);
+        totalK = M + seqK;
+    }
+
+    mx::array Q  = mx::reshape(q, {1, numQHeads_,  seq,    headDim_});
+    mx::array Kf = mx::reshape(K, {1, numKVHeads_, totalK, headDim_});
+    mx::array Vf = mx::reshape(V, {1, numKVHeads_, totalK, headDim_});
+    mx::array O = Q;
+    if (effectiveMask.size() > 0) {
+        mx::array M  = mx::reshape(mx::astype(effectiveMask, x.dtype()), {1, 1, seq, totalK});
+        O = mx::fast::scaled_dot_product_attention(Q, Kf, Vf, scaling_, /*window_size=*/-1, "", M);
+    } else {
+        O = mx::fast::scaled_dot_product_attention(Q, Kf, Vf, scaling_, /*window_size=*/-1, "");
+    }
 
     O = mx::transpose(mx::reshape(O, {numQHeads_, seq, headDim_}), {1, 0, 2});
     O = mx::reshape(O, {seq, numQHeads_ * headDim_});

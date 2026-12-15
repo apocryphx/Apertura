@@ -42,4 +42,30 @@ mx::array esDecodeAttnGlobalQ8(const mx::array & q, const mx::array & qBuf,
 // layers — pure dispatch overhead on a [4, 1, 512] row. One simdgroup per row.
 std::array<mx::array, 3> esQuantizeRawRows(const mx::array & kNew);
 
+// Stage 1 Palimpsest Bank fused decode attention: merges live raw-K (or Q8 raw-K) cache splits
+// with pre-encoded global-layer memory rows in one exact online-softmax pass, returning both
+// the attention output and per-stone normalized softmax mass for on-demand Mirror telemetry.
+struct ESDecodeAttnMemoryResult {
+    mx::array out;        // [numQ, headDim] bf16
+    mx::array stoneMass;  // [numQ, numStones] f32
+    mx::array liveMass;   // [numQ] f32
+};
+
+// memKRaw:  [numKV, M, headDim] bf16 contiguous (pre-norm kRaw rows for active stones).
+// memPos:   [M] int32 (-1 = pure NoPE, >= 0 = RoPE position for that memory row).
+// memBeta:  [M] f32   (salience bias <= 0 added to attention score).
+// memStone: [M] int32 (owning stone index in [0, numStones), numStones <= 64).
+ESDecodeAttnMemoryResult esDecodeAttnGlobalWithMemory(
+    const mx::array & q, const mx::array & rawBuf, int len, int pitch,
+    const mx::array & memKRaw, const mx::array & memPos,
+    const mx::array & memBeta, const mx::array & memStone, int numStones,
+    const mx::array & kw, float eps, const std::vector<float> & invFreq);
+
+ESDecodeAttnMemoryResult esDecodeAttnGlobalQ8WithMemory(
+    const mx::array & q, const mx::array & qBuf, const mx::array & scBuf, const mx::array & bsBuf,
+    int len, int pitch,
+    const mx::array & memKRaw, const mx::array & memPos,
+    const mx::array & memBeta, const mx::array & memStone, int numStones,
+    const mx::array & kw, float eps, const std::vector<float> & invFreq);
+
 }  // namespace es

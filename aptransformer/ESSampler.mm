@@ -42,13 +42,11 @@ int ESSampler::sample(const mx::array & logits) const {
         if (pc[i] >= cfg_.topP) { cutoff = i + 1; break; }
     }
 
-    // Renormalize over [0, cutoff) and sample with a simple LCG seeded from cfg_.seed.
+    // Renormalize over [0, cutoff) and sample with a per-instance LCG seeded from cfg_.seed.
     double total = 0.0;
     for (int i = 0; i < cutoff; ++i) total += pp[i];
-    static unsigned long long state = 0;
-    if (state == 0) state = cfg_.seed * 2862933555777941757ULL + 3037000493ULL;
-    state = state * 6364136223846793005ULL + 1442695040888963407ULL;
-    double r = ((double) (state >> 11) / (double) (1ULL << 53)) * total;
+    rngState_ = rngState_ * 6364136223846793005ULL + 1442695040888963407ULL;
+    double r = ((double) (rngState_ >> 11) / (double) (1ULL << 53)) * total;
 
     const int * ti = topIdx.data<int>();  // int32 indices
     double acc = 0.0;

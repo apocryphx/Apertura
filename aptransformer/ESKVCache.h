@@ -28,6 +28,8 @@
 namespace es {
 namespace mx = mlx::core;
 
+class ESMemoryBank;
+
 // Shared-KV scratch for ONE forward pass (elastic E2B/E4B). The last non-shared layer of each
 // attention type writes its full K/V here; the shared layers of that type read it instead of
 // computing their own. Type index: 0 = sliding (local), 1 = full (global).
@@ -89,6 +91,15 @@ public:
     // The row quantizer behind updateRawQ8 ({q u8, scale f32, bias f32} per row along the
     // last axis) — public so the cacheless probe path can mirror the cached values exactly.
     static std::array<mx::array, 3> quantizeRawRows(const mx::array & kNew);
+
+    // Extract a contiguous bf16 raw-K slice [begin, end) from a rawKV or rawKVQ8 global layer.
+    // Used by ESMemoryBank::encodeStone to seal newly prefilled stones in the persona frame.
+    mx::array extractRawSlice(int layer, int begin, int end) const;
+
+    // Optional Palimpsest Memory Bank attached to this session's cache (global rawKV layers
+    // attend over active stones alongside the live cache; null = untouched stock Gemma-4).
+    void setMemoryBank(ESMemoryBank * bank) { memoryBank_ = bank; }
+    ESMemoryBank * memoryBank() const { return memoryBank_; }
 
     // ── Compiled-step mode (P3). While engaged, update() ignores its mode arguments and instead:
     // scatter-writes kNew/vNew into the fixed-capacity slot buffer at a POSITION GIVEN AS AN
@@ -228,6 +239,7 @@ private:
         int len = 0;
     };
     std::vector<QSlot> qslots_;
+    ESMemoryBank * memoryBank_ = nullptr;
     int seqLen_ = 0;
 };
 

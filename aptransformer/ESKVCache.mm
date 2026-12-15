@@ -534,6 +534,40 @@ std::array<mx::array, 3> ESKVCache::quantizeRawRows(const mx::array & kNew) {
     return esQuantizeRawRows(kNew);
 }
 
+mx::array ESKVCache::extractRawSlice(int layer, int begin, int end) const {
+    if (layer < 0 || layer >= (int) slots_.size())
+        throw std::out_of_range("ESKVCache::extractRawSlice: layer index out of range");
+    if (begin < 0 || end < begin)
+        throw std::invalid_argument("ESKVCache::extractRawSlice: invalid slice range");
+
+    const Slot & s = slots_[layer];
+    if (s.k.has_value() && !s.v.has_value()) {
+        if (end > s.len)
+            throw std::out_of_range("ESKVCache::extractRawSlice: range exceeds bf16 raw slot length");
+        const int kvH = s.k->shape(0), hd = s.k->shape(2);
+        return mx::contiguous(mx::slice(*s.k, {0, begin, 0}, {kvH, end, hd}));
+    }
+    const RQ8Slot & r = rq8slots_[layer];
+    if (r.q.has_value()) {
+        if (end > r.len)
+            throw std::out_of_range("ESKVCache::extractRawSlice: range exceeds q8 raw slot length");
+        const int kvH = r.q->shape(0), hd = r.q->shape(2);
+        mx::array q  = mx::slice(*r.q,  {0, begin, 0}, {kvH, end, hd});
+        mx::array sc = mx::slice(*r.sc, {0, begin, 0}, {kvH, end, 1});
+        mx::array bs = mx::slice(*r.bs, {0, begin, 0}, {kvH, end, 1});
+        mx::array dq = mx::astype(mx::add(mx::multiply(mx::astype(q, mx::float32), sc), bs),
+                                  mx::bfloat16);
+        return mx::contiguous(dq);
+    }
+    if (k_[layer].has_value() && !v_[layer].has_value()) {
+        if (end > k_[layer]->shape(1))
+            throw std::out_of_range("ESKVCache::extractRawSlice: range exceeds legacy raw length");
+        const int kvH = k_[layer]->shape(0), hd = k_[layer]->shape(2);
+        return mx::contiguous(mx::slice(*k_[layer], {0, begin, 0}, {kvH, end, hd}));
+    }
+    throw std::runtime_error("ESKVCache::extractRawSlice: layer does not hold raw-K storage");
+}
+
 ESKVCache::RawQ8 ESKVCache::updateRawQ8(int layer, const mx::array & kNew) {
     const int kvH = kNew.shape(0), nNew = kNew.shape(1), hd = kNew.shape(2);
     RQ8Slot & s = rq8slots_[layer];

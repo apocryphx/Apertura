@@ -18,7 +18,8 @@ struct ESSamplingConfig {
 
 class ESSampler {
 public:
-    explicit ESSampler(const ESSamplingConfig & cfg) : cfg_(cfg) {}
+    explicit ESSampler(const ESSamplingConfig & cfg)
+        : cfg_(cfg), rngState_(cfg.seed * 2862933555777941757ULL + 3037000493ULL) {}
 
     // logits: [vocab]. Returns a token id.
     int sample(const mx::array & logits) const;
@@ -31,6 +32,7 @@ public:
 
 private:
     ESSamplingConfig cfg_;
+    mutable unsigned long long rngState_;
 };
 
 }  // namespace es

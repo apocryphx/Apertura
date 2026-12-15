@@ -412,18 +412,175 @@ static mx::array combineSplits(const std::vector<mx::array> & outs, int numQ, in
     return merged[0];
 }
 
-mx::array esDecodeAttnGlobal(const mx::array & q, const mx::array & rawBuf, int len, int pitch,
-                             const mx::array & kw, float eps, const std::vector<float> & invFreq) {
-    const int numQ = q.shape(0), hd = q.shape(1);
-    const int numKV = rawBuf.shape(0);
-    if (hd != 512 || numQ != numKV * 8 || rawBuf.shape(2) != 512)
-        throw std::invalid_argument("esDecodeAttnGlobal: expects headDim 512 with 8 query heads per KV head");
-    if ((int) invFreq.size() < 64)
-        throw std::invalid_argument("esDecodeAttnGlobal: invFreq table too short");
+// Palimpsest Bank Pass 1B: streams pre-encoded memory kRaw rows with per-row virtual position
+// (pos < 0 => pure NoPE), per-row salience bias beta, and per-stone softmax mass accumulation
+// (up to 64 stones, 2 scalar registers per lane across the 32-lane simdgroup — zero register spill).
+static const char * kDecodeAttnMemorySource = R"(
+    const int split     = threadgroup_position_in_grid.x;
+    const int kvh       = threadgroup_position_in_grid.y;
+    const int tid       = thread_position_in_threadgroup.x;
+    const int sg        = tid / 32;
+    const int lane      = tid % 32;
+    const int d0        = lane * 16;
 
-    // v10 probe toggle: APERTURA_DECODE_V10=1 selects the register-resident dim-split
-    // kernel (4 simdgroups / 128 threads per threadgroup) — in-model arms for the
-    // occupancy redesign, gated standalone by Tools/gpuharness verify.
+    const int M         = params[0];
+    const int S         = params[1];
+    const int numStones = params[2];
+    const float eps     = fparams[0];
+    const float scale   = fparams[1];
+
+    const int rows   = (M + S - 1) / S;
+    const int r0     = split * rows;
+    const int r1     = min(r0 + rows, M);
+
+    float qreg[16];
+    for (int i = 0; i < 16; ++i) qreg[i] = (float) q[(kvh * 8 + sg) * 512 + d0 + i];
+
+    threadgroup bfloat16_t tile[4 * 512];
+    threadgroup bfloat16_t kT[4 * 512];
+    threadgroup float csC[4 * 64];
+    threadgroup float csS[4 * 64];
+    threadgroup float rinvT[4];
+    threadgroup float betaT[4];
+    threadgroup int   stoneT[4];
+
+    float m = -3.0e38f, l = 0.0f;
+    float stoneL0 = 0.0f, stoneL1 = 0.0f;
+    float acc[16];
+    for (int i = 0; i < 16; ++i) acc[i] = 0.0f;
+
+    for (int t0 = r0; t0 < r1; t0 += 4) {
+        const int nt = min(4, r1 - t0);
+
+        if (sg < 4 && sg < nt) {
+            const device bfloat16_t * src = mkraw + ((size_t) kvh * M + t0 + sg) * 512;
+            float ss = 0.0f;
+            for (int i = 0; i < 16; ++i) {
+                bfloat16_t x = src[lane * 16 + i];
+                tile[sg * 512 + lane * 16 + i] = x;
+                float xf = (float) x; ss += xf * xf;
+            }
+            ss = simd_sum(ss);
+            if (lane == 0) {
+                rinvT[sg]  = rsqrt(ss / 512.0f + eps);
+                betaT[sg]  = mbeta[t0 + sg];
+                stoneT[sg] = mstone[t0 + sg];
+            }
+        }
+        if (sg >= 4) {
+            const int basei = (tid - 128) * 2;
+            for (int u = 0; u < 2; ++u) {
+                const int idx = basei + u;
+                const int rr = idx / 64, ff = idx % 64;
+                if (rr < nt) {
+                    const int pos = mpos[t0 + rr];
+                    if (pos < 0) {
+                        csC[idx] = 1.0f;
+                        csS[idx] = 0.0f;
+                    } else {
+                        float a = (float) pos * invfreq[ff];
+                        csC[idx] = (float) (bfloat16_t) precise::cos(a);
+                        csS[idx] = (float) (bfloat16_t) precise::sin(a);
+                    }
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (int u = 0; u < 8; ++u) {
+            const int idx = tid * 8 + u;
+            const int rr = idx / 512, d = idx % 512;
+            if (rr >= nt) break;
+            const float rinv = rinvT[rr];
+            float kn = (float) tile[idx] * rinv * (float) kw[d];
+            float kd;
+            if (d < 64) {
+                float kn2 = (float) tile[rr * 512 + d + 256] * rinv * (float) kw[d + 256];
+                kd = kn * csC[rr * 64 + d] - kn2 * csS[rr * 64 + d];
+            } else if (d >= 256 && d < 320) {
+                float kn2 = (float) tile[rr * 512 + d - 256] * rinv * (float) kw[d - 256];
+                kd = kn * csC[rr * 64 + d - 256] + kn2 * csS[rr * 64 + d - 256];
+            } else {
+                kd = kn;
+            }
+            kT[idx] = (bfloat16_t) kd;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (int rr = 0; rr < nt; ++rr) {
+            const threadgroup bfloat16_t * krow = kT + rr * 512;
+            const threadgroup bfloat16_t * vraw = tile + rr * 512;
+            float dot = 0.0f;
+            for (int i = 0; i < 16; ++i) dot += qreg[i] * (float) krow[d0 + i];
+            float score = simd_sum(dot) * scale + betaT[rr];
+            float mNew = max(m, score);
+            float corr = exp(m - mNew);
+            float e = exp(score - mNew);
+            l = l * corr + e;
+            stoneL0 *= corr;
+            stoneL1 *= corr;
+            const int st = stoneT[rr];
+            if (st == lane)      stoneL0 += e;
+            if (st == lane + 32) stoneL1 += e;
+            const float p = e * rinvT[rr];
+            for (int i = 0; i < 16; ++i)
+                acc[i] = acc[i] * corr + p * (float) vraw[d0 + i];
+            m = mNew;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    const size_t hoff = ((size_t) (kvh * 8 + sg) * S + split);
+    for (int i = 0; i < 16; ++i) out_acc[hoff * 512 + d0 + i] = acc[i];
+    if (lane == 0) { out_m[hoff] = m; out_l[hoff] = l; }
+    if (lane < numStones)      out_stone_l[hoff * numStones + lane]      = stoneL0;
+    if (lane + 32 < numStones) out_stone_l[hoff * numStones + lane + 32] = stoneL1;
+)";
+
+// Unified Pass 2: merges live-cache splits + Palimpsest memory splits under one exact global
+// softmax normalizer and outputs per-stone + live normalized attention mass.
+static const char * kDecodeCombineWithMemorySource = R"(
+    const int h         = threadgroup_position_in_grid.x;
+    const int tid       = thread_position_in_threadgroup.x;
+    const int SL        = params[0];
+    const int SM        = params[1];
+    const int numStones = params[2];
+
+    threadgroup float wLive[256];
+    threadgroup float wMem[64];
+
+    float mMax = -3.0e38f;
+    for (int s = 0; s < SL; ++s) mMax = max(mMax, live_m[h * SL + s]);
+    for (int s = 0; s < SM; ++s) mMax = max(mMax, mem_m[h * SM + s]);
+    for (int s = tid; s < SL; s += 256) wLive[s] = exp(live_m[h * SL + s] - mMax);
+    for (int s = tid; s < SM; s += 256) wMem[s]  = exp(mem_m[h * SM + s] - mMax);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float lLive = 0.0f;
+    for (int s = 0; s < SL; ++s) lLive += live_l[h * SL + s] * wLive[s];
+    float lMem = 0.0f;
+    for (int s = 0; s < SM; ++s) lMem += mem_l[h * SM + s] * wMem[s];
+    const float lTot = lLive + lMem;
+
+    for (int d = tid; d < 512; d += 256) {
+        float a = 0.0f;
+        for (int s = 0; s < SL; ++s) a += live_acc[((size_t) h * SL + s) * 512 + d] * wLive[s];
+        for (int s = 0; s < SM; ++s) a += mem_acc[((size_t) h * SM + s) * 512 + d] * wMem[s];
+        out[h * 512 + d] = (T) (a / lTot);
+    }
+    if (tid == 0) out_live_mass[h] = lLive / lTot;
+    for (int k = tid; k < numStones; k += 256) {
+        float sk = 0.0f;
+        for (int s = 0; s < SM; ++s)
+            sk += mem_stone_l[((size_t) h * SM + s) * numStones + k] * wMem[s];
+        out_stone_mass[h * numStones + k] = sk / lTot;
+    }
+)";
+
+static std::vector<mx::array> runLiveRawPass1(const mx::array & q, const mx::array & rawBuf,
+                                              int len, int pitch, const mx::array & kw,
+                                              float eps, const std::vector<float> & invFreq, int S) {
+    const int numKV = rawBuf.shape(0), hd = q.shape(1);
     static const bool useV10 = std::getenv("APERTURA_DECODE_V10") != nullptr;
     static auto kernel = mx::fast::metal_kernel(
         useV10 ? "apertura_decode_attn_g_v10" : "apertura_decode_attn_g",
@@ -434,21 +591,116 @@ mx::array esDecodeAttnGlobal(const mx::array & q, const mx::array & rawBuf, int 
         /*ensure_row_contiguous=*/false);
     const int tgw = useV10 ? 128 : 256;
 
-    const int S = 256;   // in-model needs 256 (see doc); keep <= 256: combine's wS staging
     std::vector<int> ip = {len, pitch, S};
-    std::vector<float> fp = {eps, 1.0f};   // scaling 1.0 — QK-norm absorbs 1/sqrt(d)
+    std::vector<float> fp = {eps, 1.0f};
     mx::array params(ip.data(), {3}, mx::int32);
     mx::array fparams(fp.data(), {2}, mx::float32);
     mx::array invf(invFreq.data(), {(int) invFreq.size()}, mx::float32);
 
-    auto outs = kernel(
+    return kernel(
         {q, rawBuf, kw, invf, params, fparams},
         {{numKV, 8, S, hd}, {numKV, 8, S}, {numKV, 8, S}},
         {mx::float32, mx::float32, mx::float32},
         std::make_tuple(tgw * S, numKV, 1),
         std::make_tuple(tgw, 1, 1),
         {}, std::nullopt, false, {});
+}
 
+static std::vector<mx::array> runLiveQ8Pass1(const mx::array & q, const mx::array & qBuf,
+                                             const mx::array & scBuf, const mx::array & bsBuf,
+                                             int len, int pitch, const mx::array & kw,
+                                             float eps, const std::vector<float> & invFreq, int S) {
+    const int numKV = qBuf.shape(0), hd = q.shape(1);
+    static auto kernel = mx::fast::metal_kernel(
+        "apertura_decode_attn_g_q8",
+        {"q", "kq", "ksc", "kbs", "kw", "invfreq", "params", "fparams"},
+        {"out_acc", "out_m", "out_l"},
+        kDecodeAttnQ8Source,
+        "#include <metal_simdgroup>\n#include <metal_math>\nusing namespace metal;\n",
+        /*ensure_row_contiguous=*/false);
+
+    std::vector<int> ip = {len, pitch, S};
+    std::vector<float> fp = {eps, 1.0f};
+    mx::array params(ip.data(), {3}, mx::int32);
+    mx::array fparams(fp.data(), {2}, mx::float32);
+    mx::array invf(invFreq.data(), {(int) invFreq.size()}, mx::float32);
+
+    return kernel(
+        {q, qBuf, scBuf, bsBuf, kw, invf, params, fparams},
+        {{numKV, 8, S, hd}, {numKV, 8, S}, {numKV, 8, S}},
+        {mx::float32, mx::float32, mx::float32},
+        std::make_tuple(256 * S, numKV, 1),
+        std::make_tuple(256, 1, 1),
+        {}, std::nullopt, false, {});
+}
+
+static ESDecodeAttnMemoryResult runMemoryAndCombine(
+    const std::vector<mx::array> & liveOuts, int SL,
+    const mx::array & q, const mx::array & memKRaw, const mx::array & memPos,
+    const mx::array & memBeta, const mx::array & memStone, int numStones,
+    const mx::array & kw, float eps, const std::vector<float> & invFreq) {
+    const int numQ = q.shape(0), hd = q.shape(1);
+    const int numKV = memKRaw.shape(0), M = memKRaw.shape(1);
+    if (hd != 512 || numQ != numKV * 8 || memKRaw.shape(2) != 512)
+        throw std::invalid_argument("esDecodeAttnWithMemory: expects headDim 512 with 8 Q heads per KV head");
+    if (M <= 0 || numStones < 1 || numStones > 64)
+        throw std::invalid_argument("esDecodeAttnWithMemory: invalid memory rows or stone count (1..64)");
+
+    static auto memKernel = mx::fast::metal_kernel(
+        "apertura_decode_attn_mem",
+        {"q", "mkraw", "kw", "invfreq", "mpos", "mbeta", "mstone", "params", "fparams"},
+        {"out_acc", "out_m", "out_l", "out_stone_l"},
+        kDecodeAttnMemorySource,
+        "#include <metal_simdgroup>\n#include <metal_math>\nusing namespace metal;\n",
+        /*ensure_row_contiguous=*/false);
+
+    static auto combineMem = mx::fast::metal_kernel(
+        "apertura_decode_attn_combine_mem",
+        {"live_acc", "live_m", "live_l", "mem_acc", "mem_m", "mem_l", "mem_stone_l", "params"},
+        {"out", "out_stone_mass", "out_live_mass"},
+        kDecodeCombineWithMemorySource,
+        "#include <metal_math>\nusing namespace metal;\n",
+        /*ensure_row_contiguous=*/false);
+
+    const int SM = std::min(64, std::max(1, (M + 15) / 16));
+    std::vector<int> mp = {M, SM, numStones};
+    std::vector<float> fp = {eps, 1.0f};
+    mx::array mparams(mp.data(), {3}, mx::int32);
+    mx::array fparams(fp.data(), {2}, mx::float32);
+    mx::array invf(invFreq.data(), {(int) invFreq.size()}, mx::float32);
+
+    auto memOuts = memKernel(
+        {q, memKRaw, kw, invf, memPos, memBeta, memStone, mparams, fparams},
+        {{numKV, 8, SM, hd}, {numKV, 8, SM}, {numKV, 8, SM}, {numKV, 8, SM, numStones}},
+        {mx::float32, mx::float32, mx::float32, mx::float32},
+        std::make_tuple(256 * SM, numKV, 1),
+        std::make_tuple(256, 1, 1),
+        {}, std::nullopt, false, {});
+
+    std::vector<int> cp = {SL, SM, numStones};
+    mx::array cparams(cp.data(), {3}, mx::int32);
+    auto merged = combineMem(
+        {liveOuts[0], liveOuts[1], liveOuts[2],
+         memOuts[0],  memOuts[1],  memOuts[2], memOuts[3], cparams},
+        {{numQ, hd}, {numQ, numStones}, {numQ}},
+        {q.dtype(), mx::float32, mx::float32},
+        std::make_tuple(256 * numQ, 1, 1),
+        std::make_tuple(256, 1, 1),
+        {{"T", q.dtype()}}, std::nullopt, false, {});
+    return {merged[0], merged[1], merged[2]};
+}
+
+mx::array esDecodeAttnGlobal(const mx::array & q, const mx::array & rawBuf, int len, int pitch,
+                             const mx::array & kw, float eps, const std::vector<float> & invFreq) {
+    const int numQ = q.shape(0), hd = q.shape(1);
+    const int numKV = rawBuf.shape(0);
+    if (hd != 512 || numQ != numKV * 8 || rawBuf.shape(2) != 512)
+        throw std::invalid_argument("esDecodeAttnGlobal: expects headDim 512 with 8 query heads per KV head");
+    if ((int) invFreq.size() < 64)
+        throw std::invalid_argument("esDecodeAttnGlobal: invFreq table too short");
+
+    const int S = 256;   // in-model needs 256 (see doc); keep <= 256: combine's wS staging
+    auto outs = runLiveRawPass1(q, rawBuf, len, pitch, kw, eps, invFreq, S);
     return combineSplits(outs, numQ, hd, S, q.dtype());
 }
 
@@ -465,30 +717,48 @@ mx::array esDecodeAttnGlobalQ8(const mx::array & q, const mx::array & qBuf,
     if ((int) invFreq.size() < 64)
         throw std::invalid_argument("esDecodeAttnGlobalQ8: invFreq table too short");
 
-    static auto kernel = mx::fast::metal_kernel(
-        "apertura_decode_attn_g_q8",
-        {"q", "kq", "ksc", "kbs", "kw", "invfreq", "params", "fparams"},
-        {"out_acc", "out_m", "out_l"},
-        kDecodeAttnQ8Source,
-        "#include <metal_simdgroup>\n#include <metal_math>\nusing namespace metal;\n",
-        /*ensure_row_contiguous=*/false);
-
     const int S = 256;   // same split count as the bf16 kernel (see its comment)
-    std::vector<int> ip = {len, pitch, S};
-    std::vector<float> fp = {eps, 1.0f};   // scaling 1.0 — QK-norm absorbs 1/sqrt(d)
-    mx::array params(ip.data(), {3}, mx::int32);
-    mx::array fparams(fp.data(), {2}, mx::float32);
-    mx::array invf(invFreq.data(), {(int) invFreq.size()}, mx::float32);
-
-    auto outs = kernel(
-        {q, qBuf, scBuf, bsBuf, kw, invf, params, fparams},
-        {{numKV, 8, S, hd}, {numKV, 8, S}, {numKV, 8, S}},
-        {mx::float32, mx::float32, mx::float32},
-        std::make_tuple(256 * S, numKV, 1),
-        std::make_tuple(256, 1, 1),
-        {}, std::nullopt, false, {});
-
+    auto outs = runLiveQ8Pass1(q, qBuf, scBuf, bsBuf, len, pitch, kw, eps, invFreq, S);
     return combineSplits(outs, numQ, hd, S, q.dtype());
+}
+
+ESDecodeAttnMemoryResult esDecodeAttnGlobalWithMemory(
+    const mx::array & q, const mx::array & rawBuf, int len, int pitch,
+    const mx::array & memKRaw, const mx::array & memPos,
+    const mx::array & memBeta, const mx::array & memStone, int numStones,
+    const mx::array & kw, float eps, const std::vector<float> & invFreq) {
+    const int numQ = q.shape(0), hd = q.shape(1);
+    const int numKV = rawBuf.shape(0);
+    if (hd != 512 || numQ != numKV * 8 || rawBuf.shape(2) != 512)
+        throw std::invalid_argument("esDecodeAttnGlobalWithMemory: expects headDim 512 with 8 Q heads per KV head");
+    if ((int) invFreq.size() < 64)
+        throw std::invalid_argument("esDecodeAttnGlobalWithMemory: invFreq table too short");
+
+    const int SL = 256;
+    auto liveOuts = runLiveRawPass1(q, rawBuf, len, pitch, kw, eps, invFreq, SL);
+    return runMemoryAndCombine(liveOuts, SL, q, memKRaw, memPos, memBeta, memStone, numStones,
+                               kw, eps, invFreq);
+}
+
+ESDecodeAttnMemoryResult esDecodeAttnGlobalQ8WithMemory(
+    const mx::array & q, const mx::array & qBuf, const mx::array & scBuf, const mx::array & bsBuf,
+    int len, int pitch,
+    const mx::array & memKRaw, const mx::array & memPos,
+    const mx::array & memBeta, const mx::array & memStone, int numStones,
+    const mx::array & kw, float eps, const std::vector<float> & invFreq) {
+    const int numQ = q.shape(0), hd = q.shape(1);
+    const int numKV = qBuf.shape(0);
+    if (hd != 512 || numQ != numKV * 8 || qBuf.shape(2) != 512)
+        throw std::invalid_argument("esDecodeAttnGlobalQ8WithMemory: expects headDim 512 with 8 Q heads per KV head");
+    if (qBuf.dtype() != mx::uint8)
+        throw std::invalid_argument("esDecodeAttnGlobalQ8WithMemory: qBuf must be uint8");
+    if ((int) invFreq.size() < 64)
+        throw std::invalid_argument("esDecodeAttnGlobalQ8WithMemory: invFreq table too short");
+
+    const int SL = 256;
+    auto liveOuts = runLiveQ8Pass1(q, qBuf, scBuf, bsBuf, len, pitch, kw, eps, invFreq, SL);
+    return runMemoryAndCombine(liveOuts, SL, q, memKRaw, memPos, memBeta, memStone, numStones,
+                               kw, eps, invFreq);
 }
 
 // One simdgroup per row: lane holds 16 elements, simd_min/simd_max give the row range,
