@@ -1,6 +1,6 @@
 # The `.apml` Bundle — Apertura Model Package
 
-**Status:** design spec (pre-implementation) · **Format version:** 1 · **Owner:** Apertura
+**Status:** implemented (v1.1, backwards-compatible with v1) · **Format version:** 1 · **Owner:** Apertura
 
 A self-contained, MLX-native, on-disk package for an Apertura model: quantized
 weights + tokenizer + config + a self-describing manifest, presented to the
@@ -97,20 +97,25 @@ feature: Python tools can read members directly).
 ```
 Gemma-Apertura-31B-Q4.apml/          ← Finder: one file
   manifest.json                      # self-describing trust anchor (see §4)
-  config.json                        # ESModelConfig source (HF text_config)
+  config.json                        # ESModelConfig source (HF text_config + vision_config)
   tokenizer.json                     # consumed directly by OCTTokenizer (BOM-safe)
   chat_template.jinja                # optional
   generation_config.json             # optional
   weights/
     mlx-q4/                          # one directory per runtime variant (§7)
-      model.safetensors              # (or sharded model-00001-of-000NN + index)
-      quantization.json              # bits, group_size, embed_bits, per-tensor scheme
+      text-00001-of-0000N.safetensors # ~4 GiB sharded text weights (or model.safetensors < 4 GiB)
+      vision.safetensors             # optional bf16 vision tower/embedder (separate from text)
+      quantization.json              # defaults, lattice fit stats, optional per_tensor overrides
+  adapters/                          # optional, reserved (LoRA / Stage 2 memory sidecars)
 ```
 
 Rules:
 - The **directory is the unit**; the loader entry point is the package URL.
 - Weights live under `weights/<variant-id>/` so adding/removing a variant never
   touches the top-level contract.
+- **Vision stays separate from text (`vision.safetensors`):** a text-only load never maps
+  vision weights, and `vision.safetensors` can be attached to an existing text-only `.apml`
+  bundle without re-quantizing or re-uploading the text shards.
 - Keep members in their *natural* format; do not embed large blobs into JSON.
 
 ---
@@ -124,51 +129,68 @@ The manifest is the self-identifier and trust anchor — Apertura's analogue of
 {
   "format_version": 1,                       // loader refuses unknown MAJOR
   "kind": "apertura-model",                  // disambiguates from raw HF safetensors
-  "name": "Gemma 4 31B (QAT q4_0) — Apertura Q4",
-  "created": "2026-06-19T00:00:00Z",         // stamp at write time (not in-script)
+  "name": "gemma-4-31b-it-qat-q4",           // bundle display stem
+  "created": "2026-12-15T17:45:00Z",         // ISO-8601 UTC stamp at export time
 
-  "architecture": "gemma4",                  // selects the ESGemma4* assembly
+  "architecture": "gemma4",                  // selects the ESGemma4* assembly (validated on load)
+  "modalities": ["text", "vision"],          // "vision" iff vision_files are bundled
   "config": "config.json",                   // path within the package
 
   "tokenizer": { "file": "tokenizer.json", "kind": "huggingface-tokenizers" },
   "chat_template": "chat_template.jinja",
 
-  "source": {                                // provenance
+  "source": {                                // normalized provenance (never leaks local home paths)
     "model_id": "google/gemma-4-31B-it-qat-q4_0-unquantized",
-    "revision": "<hf commit sha>",
-    "recipe": "mlx affine quant, group_size=64, bits=4, embed_bits=8"
-  },
-
-  "calibration": {                           // the instrument's self-check
-    "reference": "google/gemma-4-31b-it",
-    "byte_identity": "argmax-stable",        // claim this artifact was certified against
-    "hash": "<sha256 of canonical logits or id stream over the conformance corpus>"
+    "revision": "<hf commit sha>"
   },
 
   "default_variant": "mlx-q4",
   "variants": [
     {
       "id": "mlx-q4",
-      "runtime": "mlx",                      // "mlx" now; reserved: "coreai"
+      "runtime": "mlx",                      // validated: "mlx" now; reserved: "coreai"
       "path": "weights/mlx-q4",
       "precision": "q4",
-      "quantization": {                      // also duplicated in the variant's quantization.json
+      "quantization": {                      // concise default summary; per_tensor/lattice details live in quantization.json
         "scheme": "mlx-affine",
-        "bits": 4, "group_size": 64, "embed_bits": 8
+        "bits": 4, "group_size": 32, "embed_bits": 4, "ple_bits": 8,
+        "lattice": "qat-int4-g32"
       },
-      "files": ["model.safetensors"],        // or the shard list + index
-      "approx_bytes": 18000000000
+      "files": [                             // text weights (~4 GiB shards, or single model.safetensors)
+        "text-00001-of-00005.safetensors",
+        "..."
+      ],
+      "vision_files": ["vision.safetensors"], // optional; skipped on text-only loads
+      "text_fingerprint": "<sha256>",        // SHA-256 of text safetensors headers + config + quant (rename & vision invariant)
+      "vision_fingerprint": "<sha256>",      // optional; SHA-256 of vision safetensors headers
+      "approx_bytes": 19950000000
     }
     // future: { "id": "mlx-bf16", ... }, { "id": "coreai", "runtime": "coreai", "files": ["model.aimodelc"] }
   ]
 }
 ```
 
-Validation on load:
-1. `format_version` major must be known, else refuse.
+### `quantization.json` (`weights/<variant-id>/quantization.json`)
+Holds the variant defaults plus optional provenance (`lattice_*` fit stats) and optional
+**per-tensor overrides** for mixed precision (for example, keeping Gemma-4's 10 global
+attention layers at Q8 or bf16 while keeping local layers and MLPs at Q4 lattice):
+
+```jsonc
+{
+  "scheme": "mlx-affine",
+  "bits": 4, "group_size": 32, "embed_bits": 4, "ple_bits": 8,
+  "per_tensor": {
+    "layers.5.self_attn.q_proj.weight": { "bits": 8, "group_size": 32 }
+  }
+}
+```
+
+Validation on load (`ESWeightLoader::loadBundle`):
+1. `format_version` major must be `1`, else refuse.
 2. `kind == "apertura-model"`, else treat as a foreign directory.
-3. Resolve `default_variant` (or a caller-requested id) → load that variant only.
-4. Optionally verify `calibration.hash` after load (instrument self-test).
+3. `architecture` must be `gemma4` / `gemma4_text`; `variant.runtime` must be `mlx`; `quantization.scheme` must be `mlx-affine`; `path` and `files`/`vision_files` must not contain `..` or absolute paths.
+4. Resolve `default_variant` → load `files` (and `vision_files` iff `config.hasVision()`).
+5. `text_fingerprint` drives rename-invariant KV checkpoint & Palimpsest Memory Bank identity (adding `vision_files` never invalidates text checkpoints or sealed `kRaw` memory stones).
 
 ---
 
@@ -294,8 +316,8 @@ type prefix — all clear of the above.
 
 ## 9. Open questions
 
-- Sharding threshold for `model.safetensors` (single file vs N×5 GB shards).
-- Whether `calibration.hash` covers logits or the argmax id-stream (id-stream is
+- Whether `calibration.hash` should cover logits or the argmax id-stream (id-stream is
   cheaper and matches the byte-identity contract).
 - Whether to copy the full `tokenizer.json` or also record its source hash for
+  deduplication across sibling `.apml` variants.
   provenance.

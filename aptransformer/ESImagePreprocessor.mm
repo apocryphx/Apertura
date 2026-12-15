@@ -237,13 +237,58 @@ ESImagePatches ESImagePreprocessor::process(CGImageRef image, int budget) const 
     return out;
 }
 
+// Apply EXIF orientation (kCGImagePropertyOrientation 2..8) as an exact pixel permutation
+// so portrait photos from iPhone/cameras arrive upright before resizing and patchification.
+static CGImageRef esApplyExifOrientation(CGImageRef img, int orient) {
+    if (orient <= 1 || orient > 8) return CGImageRetain(img);
+    const size_t w = CGImageGetWidth(img), h = CGImageGetHeight(img);
+    const bool swap = (orient >= 5);
+    const size_t outW = swap ? h : w, outH = swap ? w : h;
+
+    CGAffineTransform xf = CGAffineTransformIdentity;
+    switch (orient) {
+        case 2: xf = CGAffineTransformMake(-1,  0,  0,  1, (CGFloat)w, 0);          break;
+        case 3: xf = CGAffineTransformMake(-1,  0,  0, -1, (CGFloat)w, (CGFloat)h); break;
+        case 4: xf = CGAffineTransformMake( 1,  0,  0, -1, 0,          (CGFloat)h); break;
+        case 5: xf = CGAffineTransformMake( 0, -1, -1,  0, (CGFloat)h, (CGFloat)w); break;
+        case 6: xf = CGAffineTransformMake( 0, -1,  1,  0, 0,          (CGFloat)w); break;
+        case 7: xf = CGAffineTransformMake( 0,  1,  1,  0, 0,          0);          break;
+        case 8: xf = CGAffineTransformMake( 0,  1, -1,  0, (CGFloat)h, 0);          break;
+        default: return CGImageRetain(img);
+    }
+
+    CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    CGContextRef ctx = CGBitmapContextCreate(
+        nullptr, outW, outH, 8, outW * 4, cs,
+        (CGBitmapInfo) kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+    CGColorSpaceRelease(cs);
+    if (!ctx) return CGImageRetain(img);
+    CGContextSetInterpolationQuality(ctx, kCGInterpolationNone);
+    CGContextConcatCTM(ctx, xf);
+    CGContextDrawImage(ctx, CGRectMake(0, 0, (CGFloat)w, (CGFloat)h), img);
+    CGImageRef rotated = CGBitmapContextCreateImage(ctx);
+    CGContextRelease(ctx);
+    return rotated ? rotated : CGImageRetain(img);
+}
+
 ESImagePatches ESImagePreprocessor::processFile(const std::string & path, int budget) const {
     NSURL * url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:path.c_str()]];
     CGImageSourceRef src = CGImageSourceCreateWithURL((__bridge CFURLRef) url, nullptr);
     if (!src) throw std::runtime_error("ESImagePreprocessor: cannot open " + path);
-    CGImageRef img = CGImageSourceCreateImageAtIndex(src, 0, nullptr);
+    int orient = 1;
+    CFDictionaryRef props = CGImageSourceCopyPropertiesAtIndex(src, 0, nullptr);
+    if (props) {
+        CFNumberRef oNum = (CFNumberRef) CFDictionaryGetValue(props, kCGImagePropertyOrientation);
+        if (oNum && CFGetTypeID(oNum) == CFNumberGetTypeID()) {
+            CFNumberGetValue(oNum, kCFNumberIntType, &orient);
+        }
+        CFRelease(props);
+    }
+    CGImageRef raw = CGImageSourceCreateImageAtIndex(src, 0, nullptr);
     CFRelease(src);
-    if (!img) throw std::runtime_error("ESImagePreprocessor: not a decodable image: " + path);
+    if (!raw) throw std::runtime_error("ESImagePreprocessor: not a decodable image: " + path);
+    CGImageRef img = esApplyExifOrientation(raw, orient);
+    CGImageRelease(raw);
     ESImagePatches out = process(img, budget);
     CGImageRelease(img);
     return out;

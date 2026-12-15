@@ -61,7 +61,11 @@ public:
     // A tensor is pre-quantized iff its companion `<name>.scales` is present.
     bool hasQuantized(const std::string & name) const { return weights_.count(name + ".scales") > 0; }
     struct QuantTriple { mx::array weight, scales, biases; };
+    struct QuantSpec   { int bits = 0; int groupSize = 64; };
     QuantTriple quantized(const std::string & name) const;
+    // Per-tensor quantization parameters (checks optional quantization.json `per_tensor`
+    // overrides first, else falls back to `{defaultBits, bundleGroupSize_}`).
+    QuantSpec quantSpecFor(const std::string & name, int defaultBits) const;
     int bundleBits() const { return bundleBits_; }
     int bundleGroupSize() const { return bundleGroupSize_; }
     int bundleEmbedBits() const { return bundleEmbedBits_; }
@@ -70,6 +74,10 @@ public:
     // trained lattice, so the factories keep the head / PLE table verbatim even when a different
     // width is requested — any re-quantization would only lose fidelity.
     bool bundleLattice() const { return bundleLattice_; }
+    // Rename-invariant SHA-256 of text safetensors headers + config + quant summary (independent
+    // of vision_files so adding vision never invalidates text KV checkpoints or Palimpsest banks).
+    const std::string & textFingerprint() const { return textFingerprint_; }
+    const std::string & visionFingerprint() const { return visionFingerprint_; }
 
     std::string layerKey(int idx, const std::string & suffix) const {
         return "layers." + std::to_string(idx) + "." + suffix;
@@ -80,12 +88,15 @@ private:
     void loadBundle(const std::string & packageDir, const ESModelConfig & config);
 
     std::unordered_map<std::string, mx::array> weights_;
+    std::unordered_map<std::string, QuantSpec> perTensorQuant_;
     bool isBundle_         = false;
     int  bundleBits_       = 0;
     int  bundleGroupSize_  = 64;
     int  bundleEmbedBits_  = 0;
     int  bundlePleBits_    = 0;
     bool bundleLattice_    = false;
+    std::string textFingerprint_;
+    std::string visionFingerprint_;
 };
 
 // --- Layer factories --------------------------------------------------------
@@ -127,6 +138,16 @@ struct ESBundleExportOptions {
     // requested bits and is reported. embed/ple tensors on the lattice are stored at 4 bits
     // (exact) regardless of embedBits/pleBits, and the manifest records the bits actually written.
     bool lattice   = false;
+    // Mixed precision: when >= 0, projections inside global attention layers
+    // (`layers.<L>.self_attn.*` where !config.isSliding(L)) are quantized at `globalAttnBits`
+    // (0 = keep bf16, 8 = Q8) instead of `bits` and recorded in `quantization.json` `per_tensor`.
+    int globalAttnBits = -1;
+    // Max bytes per text safetensors shard (default 4 GiB -> `text-00001-of-0000N.safetensors`;
+    // 0 or total <= shardMaxBytes writes a single `model.safetensors`).
+    size_t shardMaxBytes = 4ULL * 1024ULL * 1024ULL * 1024ULL;
+    // Export vision tensors (`vision_tower.*`, `vision_embedder.*`, `embed_vision.*`) into a
+    // separate `vision.safetensors` file when present in the source checkpoint.
+    bool includeVision = true;
     std::string variantId      = "mlx-q4";
     std::string sourceModelId;   // provenance (optional)
     std::string sourceRevision;  // provenance (optional)
@@ -138,6 +159,12 @@ bool exportQuantizedBundle(const std::string & modelDir,
                            const std::string & outPackagePath,
                            const ESBundleExportOptions & opts,
                            std::string * error = nullptr);
+
+// Attach a separate bf16 `vision.safetensors` from an HF snapshot onto an existing `.apml`
+// bundle without touching its text weights or `text_fingerprint`.
+bool attachVisionToBundle(const std::string & hfModelDir,
+                          const std::string & bundlePath,
+                          std::string * error = nullptr);
 
 // --- QAT lattice-exact quantization (int4, group 32, learned step) ---------------
 //

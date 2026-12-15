@@ -18,6 +18,8 @@
 #include "ESDecodeAttn.h"
 #include "ESKVCache.h"
 #include "ESMemoryBank.h"
+#include "ESImagePreprocessor.h"
+#import <ImageIO/ImageIO.h>
 #include "mlx/random.h"
 #import <Foundation/Foundation.h>
 
@@ -632,6 +634,274 @@ static float maxAbsDiff(const mx::array & a, const mx::array & b) {
         XCTAssertEqualWithAccuracy(tel.byLayer[0].liveMassSum, 0.75f, 1e-5f);
 
         [[NSFileManager defaultManager] removeItemAtPath:tmp error:nil];
+    }
+}
+
+- (void)testBundleManifestValidationAndSourceNormalization {
+    @autoreleasepool {
+        NSFileManager * fm = [NSFileManager defaultManager];
+        NSString * base = [NSTemporaryDirectory() stringByAppendingPathComponent:
+                           [@"apml-val-" stringByAppendingString:[[NSUUID UUID] UUIDString]]];
+        NSString * modelDir = [base stringByAppendingPathComponent:@"src"];
+        [fm createDirectoryAtPath:modelDir withIntermediateDirectories:YES attributes:nil error:nil];
+
+        mx::array W = mx::random::normal({64, 64}, mx::bfloat16);
+        mx::eval(W);
+        const std::string P = "model.language_model.";
+        std::unordered_map<std::string, mx::array> w = {
+            {P + "embed_tokens.weight", W},
+            {P + "layers.0.self_attn.q_proj.weight", W},
+        };
+        mx::save_safetensors([[modelDir stringByAppendingPathComponent:@"model.safetensors"] UTF8String], w);
+        [@"{\"model_type\":\"gemma4\"}" writeToFile:[modelDir stringByAppendingPathComponent:@"config.json"]
+                                         atomically:YES encoding:NSUTF8StringEncoding error:nil];
+
+        // 1. HF cache path provenance normalization + zero leftover sibling temp dirs.
+        NSString * apml = [base stringByAppendingPathComponent:@"out.apml"];
+        es::ESBundleExportOptions opts;
+        opts.bits = 4; opts.groupSize = 32; opts.embedBits = 8;
+        opts.sourceModelId = "/Users/alice/.cache/huggingface/hub/"
+                             "models--google--gemma-4-31B-it-qat-q4_0-unquantized/"
+                             "snapshots/deadbeef1234";
+        std::string err;
+        XCTAssertTrue(es::exportQuantizedBundle([modelDir UTF8String], [apml UTF8String], opts, &err),
+                      @"export failed: %s", err.c_str());
+
+        NSString * mPath = [apml stringByAppendingPathComponent:@"manifest.json"];
+        NSDictionary * manifest = [NSJSONSerialization JSONObjectWithData:[NSData dataWithContentsOfFile:mPath]
+                                                                  options:0 error:nil];
+        XCTAssertEqualObjects(manifest[@"source"][@"model_id"], @"google/gemma-4-31B-it-qat-q4_0-unquantized");
+        XCTAssertEqualObjects(manifest[@"source"][@"revision"], @"deadbeef1234");
+        for (NSString * item in [fm contentsOfDirectoryAtPath:base error:nil]) {
+            XCTAssertFalse([item hasPrefix:@".apml-tmp-"], @"leftover staging dir: %@", item);
+        }
+
+        // 2. Plain local path strips home/directory prefix (no username leak).
+        NSString * apmlLocal = [base stringByAppendingPathComponent:@"local.apml"];
+        opts.sourceModelId = "/Users/alice/Models/custom-gemma/";
+        opts.sourceRevision = "";
+        XCTAssertTrue(es::exportQuantizedBundle([modelDir UTF8String], [apmlLocal UTF8String], opts, &err),
+                      @"local export failed: %s", err.c_str());
+        NSDictionary * mLocal = [NSJSONSerialization JSONObjectWithData:
+            [NSData dataWithContentsOfFile:[apmlLocal stringByAppendingPathComponent:@"manifest.json"]]
+                                                                options:0 error:nil];
+        XCTAssertEqualObjects(mLocal[@"source"][@"model_id"], @"custom-gemma");
+
+        // 3. loadBundle contract validation rejects bad version, arch, runtime, scheme, and path traversal.
+        auto writeManifest = [&](NSDictionary * m) {
+            NSData * d = [NSJSONSerialization dataWithJSONObject:m options:0 error:nil];
+            [d writeToFile:mPath atomically:YES];
+        };
+        auto assertLoadThrows = [&](NSString * label) {
+            es::ESModelConfig cfg;
+            bool threw = false;
+            try { es::ESWeightLoader loader([apml UTF8String], cfg); }
+            catch (const std::exception &) { threw = true; }
+            XCTAssertTrue(threw, @"loadBundle should reject %@", label);
+        };
+
+        NSMutableDictionary * bad = [manifest mutableCopy];
+        bad[@"format_version"] = @2;
+        writeManifest(bad);
+        assertLoadThrows(@"format_version=2");
+
+        bad = [manifest mutableCopy];
+        bad[@"architecture"] = @"llama";
+        writeManifest(bad);
+        assertLoadThrows(@"architecture=llama");
+
+        bad = [manifest mutableCopy];
+        NSMutableDictionary * v = [manifest[@"variants"][0] mutableCopy];
+        v[@"runtime"] = @"coreai";
+        bad[@"variants"] = @[ v ];
+        writeManifest(bad);
+        assertLoadThrows(@"runtime=coreai");
+
+        bad = [manifest mutableCopy];
+        v = [manifest[@"variants"][0] mutableCopy];
+        NSMutableDictionary * q = [v[@"quantization"] mutableCopy];
+        q[@"scheme"] = @"gguf-q4k";
+        v[@"quantization"] = q;
+        bad[@"variants"] = @[ v ];
+        writeManifest(bad);
+        assertLoadThrows(@"scheme=gguf-q4k");
+
+        bad = [manifest mutableCopy];
+        v = [manifest[@"variants"][0] mutableCopy];
+        v[@"path"] = @"../escape";
+        bad[@"variants"] = @[ v ];
+        writeManifest(bad);
+        assertLoadThrows(@"unsafe variant path");
+
+        // Restoring valid manifest reloads cleanly.
+        writeManifest(manifest);
+        es::ESModelConfig cfg;
+        XCTAssertNoThrow(es::ESWeightLoader([apml UTF8String], cfg));
+
+        [fm removeItemAtPath:base error:nil];
+    }
+}
+
+- (void)testBundleV11ShardingVisionFingerprintsAndMixedPrecision {
+    @autoreleasepool {
+        NSFileManager * fm = [NSFileManager defaultManager];
+        NSString * base = [NSTemporaryDirectory() stringByAppendingPathComponent:
+                           [@"apml-v11-" stringByAppendingString:[[NSUUID UUID] UUIDString]]];
+        NSString * srcDir = [base stringByAppendingPathComponent:@"src"];
+        [fm createDirectoryAtPath:srcDir withIntermediateDirectories:YES attributes:nil error:nil];
+
+        mx::array W0 = mx::random::normal({64, 64}, mx::bfloat16);
+        mx::array W1 = mx::random::normal({64, 64}, mx::bfloat16);
+        mx::array E  = mx::random::normal({64, 64}, mx::bfloat16);
+        mx::array Vp = mx::random::normal({64, 64}, mx::bfloat16);
+        mx::array Ve = mx::random::normal({64, 64}, mx::bfloat16);
+        mx::array x  = mx::random::normal({2, 64}, mx::bfloat16);
+        mx::eval(W0, W1, E, Vp, Ve, x);
+
+        std::unordered_map<std::string, mx::array> w = {
+            {"model.language_model.embed_tokens.weight",              E},
+            {"model.language_model.layers.0.self_attn.q_proj.weight", W0}, // sliding (Q4)
+            {"model.language_model.layers.1.self_attn.q_proj.weight", W1}, // global  (Q8 override)
+            {"model.vision_tower.patch_embedder.input_proj.weight",   Vp},
+            {"model.embed_vision.embedding_projection.weight",        Ve},
+        };
+        mx::save_safetensors([[srcDir stringByAppendingPathComponent:@"model.safetensors"] UTF8String], w);
+        // Minimal Gemma-4 config with layer 0 sliding, layer 1 full_attention, plus vision_config.
+        NSString * cfgJson =
+            @"{\"model_type\":\"gemma4\","
+             @"\"text_config\":{\"hidden_size\":64,\"num_hidden_layers\":2,\"num_attention_heads\":2,"
+             @"\"num_key_value_heads\":2,\"head_dim\":32,\"global_head_dim\":32,\"intermediate_size\":128,"
+             @"\"vocab_size\":64,\"layer_types\":[\"sliding_attention\",\"full_attention\"]},"
+             @"\"vision_config\":{\"model_type\":\"gemma4_vision\",\"hidden_size\":64,\"num_hidden_layers\":1,"
+             @"\"num_attention_heads\":2,\"num_key_value_heads\":2,\"head_dim\":32,\"intermediate_size\":128}}";
+        [cfgJson writeToFile:[srcDir stringByAppendingPathComponent:@"config.json"]
+                  atomically:YES encoding:NSUTF8StringEncoding error:nil];
+
+        // 1. Export sharded text + separate vision.safetensors + mixed precision (global Q8, local Q4).
+        NSString * apml = [base stringByAppendingPathComponent:@"mixed.apml"];
+        es::ESBundleExportOptions opts;
+        opts.bits = 4; opts.groupSize = 32; opts.embedBits = 8;
+        opts.globalAttnBits = 8;
+        opts.shardMaxBytes = 4096; // force multiple text-00001-of-0000N.safetensors shards
+        opts.includeVision = true;
+        std::string err;
+        XCTAssertTrue(es::exportQuantizedBundle([srcDir UTF8String], [apml UTF8String], opts, &err),
+                      @"export failed: %s", err.c_str());
+
+        NSDictionary * manifest = [NSJSONSerialization JSONObjectWithData:
+            [NSData dataWithContentsOfFile:[apml stringByAppendingPathComponent:@"manifest.json"]]
+                                                                  options:0 error:nil];
+        XCTAssertEqualObjects(manifest[@"name"], @"mixed");
+        XCTAssertTrue([manifest[@"created"] length] >= 20);
+        XCTAssertEqualObjects(manifest[@"modalities"], (@[@"text", @"vision"]));
+        NSDictionary * v = manifest[@"variants"][0];
+        NSArray * textFiles = v[@"files"];
+        NSArray * visionFiles = v[@"vision_files"];
+        XCTAssertGreaterThan(textFiles.count, 1u, @"expected sharded text files");
+        XCTAssertTrue([textFiles[0] hasPrefix:@"text-00001-of-"]);
+        XCTAssertEqualObjects(visionFiles, (@[@"vision.safetensors"]));
+        XCTAssertEqual([(NSString *)v[@"text_fingerprint"] length], 64u);
+        XCTAssertEqual([(NSString *)v[@"vision_fingerprint"] length], 64u);
+        XCTAssertGreaterThan([v[@"approx_bytes"] unsignedLongLongValue], 0ULL);
+        XCTAssertEqualObjects(v[@"quantization"][@"mixed_precision"], @YES);
+
+        // Reload with vision enabled -> verify mixed-precision bit-exactness + vision present.
+        es::ESModelConfig cfgVis = es::ESModelConfig::fromConfigJSON([[srcDir stringByAppendingPathComponent:@"config.json"] UTF8String]);
+        es::ESWeightLoader loaderVis([apml UTF8String], cfgVis);
+        XCTAssertTrue(loaderVis.hasVisionTower());
+        XCTAssertEqual(loaderVis.quantSpecFor("layers.0.self_attn.q_proj.weight", 4).bits, 4);
+        XCTAssertEqual(loaderVis.quantSpecFor("layers.1.self_attn.q_proj.weight", 4).bits, 8);
+
+        es::ESLinear lin0Disk = es::esMakeLinear(loaderVis, "layers.0.self_attn.q_proj.weight", 0, 0);
+        es::ESLinear lin1Disk = es::esMakeLinear(loaderVis, "layers.1.self_attn.q_proj.weight", 0, 0);
+        es::ESLinear lin0Mem(W0, 4, 32);
+        es::ESLinear lin1Mem(W1, 8, 32);
+        XCTAssertEqual(maxAbsDiff(lin0Disk.forward(x), lin0Mem.forward(x)), 0.0f);
+        XCTAssertEqual(maxAbsDiff(lin1Disk.forward(x), lin1Mem.forward(x)), 0.0f);
+
+        // Reload with vision disabled -> vision.safetensors skipped, textFingerprint identical.
+        es::ESModelConfig cfgText = cfgVis; cfgText.vision.present = false;
+        es::ESWeightLoader loaderText([apml UTF8String], cfgText);
+        XCTAssertFalse(loaderText.hasVisionTower());
+        XCTAssertEqual(loaderText.textFingerprint(), loaderVis.textFingerprint());
+
+        // Rename bundle -> textFingerprint stays rename-invariant.
+        NSString * renamed = [base stringByAppendingPathComponent:@"renamed-bundle.apml"];
+        XCTAssertTrue([fm moveItemAtPath:apml toPath:renamed error:nil]);
+        es::ESWeightLoader loaderRenamed([renamed UTF8String], cfgVis);
+        XCTAssertEqual(loaderRenamed.textFingerprint(), loaderVis.textFingerprint());
+
+        // 2. Export text-only then attachVisionToBundle in place -> textFingerprint untouched!
+        NSString * textOnly = [base stringByAppendingPathComponent:@"textonly.apml"];
+        opts.includeVision = false;
+        XCTAssertTrue(es::exportQuantizedBundle([srcDir UTF8String], [textOnly UTF8String], opts, &err),
+                      @"text-only export failed: %s", err.c_str());
+        es::ESWeightLoader beforeAttach([textOnly UTF8String], cfgVis);
+        XCTAssertFalse(beforeAttach.hasVisionTower());
+        std::string fpBefore = beforeAttach.textFingerprint();
+
+        XCTAssertTrue(es::attachVisionToBundle([srcDir UTF8String], [textOnly UTF8String], &err),
+                      @"attachVisionToBundle failed: %s", err.c_str());
+        es::ESWeightLoader afterAttach([textOnly UTF8String], cfgVis);
+        XCTAssertTrue(afterAttach.hasVisionTower());
+        XCTAssertEqual(afterAttach.textFingerprint(), fpBefore,
+                       @"attaching vision must not change textFingerprint");
+        XCTAssertEqual(afterAttach.visionFingerprint().size(), (size_t)64);
+
+        [fm removeItemAtPath:base error:nil];
+    }
+}
+
+- (void)testExifOrientationAppliedInImagePreprocessor {
+    @autoreleasepool {
+        // Build a 96x48 landscape image whose stored top-left half is bright red and right half is blue.
+        const size_t W = 96, H = 48;
+        std::vector<uint8_t> rgba(W * H * 4, 0);
+        for (size_t y = 0; y < H; ++y) {
+            for (size_t x = 0; x < W; ++x) {
+                size_t idx = (y * W + x) * 4;
+                if (x < W / 2) { rgba[idx + 0] = 250; rgba[idx + 1] = 10;  rgba[idx + 2] = 10;  }
+                else           { rgba[idx + 0] = 10;  rgba[idx + 1] = 10;  rgba[idx + 2] = 250; }
+                rgba[idx + 3] = 255;
+            }
+        }
+        CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        CGContextRef ctx = CGBitmapContextCreate(rgba.data(), W, H, 8, W * 4, cs,
+                                                 (CGBitmapInfo)kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+        CGImageRef rawImg = CGBitmapContextCreateImage(ctx);
+        CGContextRelease(ctx);
+        CGColorSpaceRelease(cs);
+
+        // Save with EXIF orientation 6 (90 deg CW): visual image becomes 48x96 portrait with
+        // red on TOP half and blue on BOTTOM half.
+        NSString * jpgPath = [NSTemporaryDirectory() stringByAppendingPathComponent:
+                              [NSString stringWithFormat:@"ap-exif6-%@.jpg", [[NSUUID UUID] UUIDString]]];
+        CGImageDestinationRef dst = CGImageDestinationCreateWithURL(
+            (__bridge CFURLRef)[NSURL fileURLWithPath:jpgPath],
+            CFSTR("public.jpeg"), 1, nullptr);
+        NSDictionary * props = @{ (__bridge NSString *)kCGImagePropertyOrientation : @6 };
+        CGImageDestinationAddImage(dst, rawImg, (__bridge CFDictionaryRef)props);
+        XCTAssertTrue(CGImageDestinationFinalize(dst));
+        CFRelease(dst);
+        CGImageRelease(rawImg);
+
+        es::ESVisionConfig vcfg;
+        vcfg.present = true;
+        es::ESImagePreprocessor pre(vcfg);
+        es::ESImagePatches out = pre.processFile([jpgPath UTF8String], 70);
+        [[NSFileManager defaultManager] removeItemAtPath:jpgPath error:nil];
+
+        // Visual orientation is portrait (height > width).
+        XCTAssertGreaterThan(out.patchHeight, out.patchWidth, @"EXIF orientation 6 should produce portrait patches");
+        mx::eval(out.pixelValues);
+        const float * data = out.pixelValues.data<float>();
+        const int pp = vcfg.patchPixels();
+        // Top-most patch (row 0, col 0) should be red (R > B); bottom-most patch should be blue (B > R).
+        const float topR = data[0], topB = data[2];
+        const size_t botOff = (size_t)((out.patchHeight - 1) * out.patchWidth) * pp;
+        const float botR = data[botOff + 0], botB = data[botOff + 2];
+        XCTAssertGreaterThan(topR, topB, @"top patch should be red after 90 CW EXIF rotation");
+        XCTAssertGreaterThan(botB, botR, @"bottom patch should be blue after 90 CW EXIF rotation");
     }
 }
 

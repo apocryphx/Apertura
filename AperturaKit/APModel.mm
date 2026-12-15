@@ -321,9 +321,18 @@ static unsigned long long apWeightBytesAtURL(NSURL * url) {
     NSData * md = [NSData dataWithContentsOfFile:[dir stringByAppendingPathComponent:@"manifest.json"]];
     if (md) {
         NSDictionary * manifest = [NSJSONSerialization JSONObjectWithData:md options:0 error:nil];
-        if ([manifest[@"kind"] isEqual:@"apertura-model"])
-            return [manifest[@"modalities"] isKindOfClass:NSArray.class]
-                && [manifest[@"modalities"] containsObject:@"vision"];
+        if ([manifest[@"kind"] isEqual:@"apertura-model"]) {
+            if ([manifest[@"modalities"] isKindOfClass:NSArray.class]
+                && [manifest[@"modalities"] containsObject:@"vision"]) return YES;
+            NSString * defId = manifest[@"default_variant"];
+            for (NSDictionary * v in manifest[@"variants"]) {
+                if ([v isKindOfClass:NSDictionary.class] && [v[@"id"] isEqual:defId]) {
+                    NSArray * vf = [v[@"vision_files"] isKindOfClass:NSArray.class] ? v[@"vision_files"] : nil;
+                    return vf.count > 0;
+                }
+            }
+            return NO;
+        }
     }
     // HF snapshot: the index names the tower's tensors (a single-file checkpoint is assumed complete).
     NSData * idx = [NSData dataWithContentsOfFile:[dir stringByAppendingPathComponent:@"model.safetensors.index.json"]];
@@ -340,9 +349,19 @@ static unsigned long long apWeightBytesAtURL(NSURL * url) {
 - (unsigned long long)internalWeightBytes { return _weightBytes; }
 - (NSData *)identityData {
     NSMutableData * blob = [NSMutableData data];
-    [blob appendData:[_modelIdentifier dataUsingEncoding:NSUTF8StringEncoding]];
-    unsigned long long wb = _weightBytes;
-    [blob appendBytes:&wb length:sizeof(wb)];
+    // Prefer rename-invariant, vision-independent text_fingerprint for .apml bundles so
+    // renaming a bundle or attaching vision.safetensors never invalidates KV checkpoints
+    // or Palimpsest Memory Banks. Fall back to identifier + byte size for raw HF snapshots.
+    const std::string & tfp = _weights ? _weights->textFingerprint() : std::string();
+    if (!tfp.empty()) {
+        const char * prefix = "apml-tfp:";
+        [blob appendBytes:prefix length:strlen(prefix)];
+        [blob appendBytes:tfp.data() length:tfp.size()];
+    } else {
+        [blob appendData:[_modelIdentifier dataUsingEncoding:NSUTF8StringEncoding]];
+        unsigned long long wb = _weightBytes;
+        [blob appendBytes:&wb length:sizeof(wb)];
+    }
     int64_t head = _apConfiguration.headBits;
     [blob appendBytes:&head length:sizeof(head)];
     return blob;

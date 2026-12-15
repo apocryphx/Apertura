@@ -1845,7 +1845,8 @@ int main(int argc, const char * argv[]) {
                 || a == "--dump-mlx" || a == "--image" || a == "--image-budget"
                 || a == "--stones" || a == "--question" || a == "--deep-memory-probe"
                 || a == "--memory-bank" || a == "--summon" || a == "--betas"
-                || a == "--chain-stones" || a == "--chain-questions") { i++; continue; }
+                || a == "--chain-stones" || a == "--chain-questions"
+                || a == "--shard-gb" || a == "--global-attn-bits" || a == "--attach-vision") { i++; continue; }
             if (a.rfind("--", 0) == 0) continue;
             pos.push_back(a);
         }
@@ -1958,6 +1959,17 @@ int main(int argc, const char * argv[]) {
             return ok ? 0 : 1;
         }
 
+        // ---- --attach-vision <bundle.apml>: attach bf16 vision.safetensors from HF snapshot ----
+        if (std::string attachTarget = argValue(argc, argv, "--attach-vision"); !attachTarget.empty()) {
+            std::printf("== attach vision to .apml bundle ==\n  from : %s\n  to   : %s\n",
+                        modelDir.c_str(), attachTarget.c_str());
+            std::string err;
+            bool ok = es::attachVisionToBundle(modelDir, attachTarget, &err);
+            if (ok) std::printf("  OK: attached vision.safetensors -> %s\n", attachTarget.c_str());
+            else    std::printf("  FAILED: %s\n", err.c_str());
+            return ok ? 0 : 1;
+        }
+
         // ---- --export <out.apml>: quantize this model dir into an .apml bundle, then exit ----
         // Uses --quant / --quant-embed / --quant-group for the recipe (e.g. layers Q4 + embed Q8).
         // exportQuantizedBundle loads bf16 itself, so this runs without the heavy model build below.
@@ -1971,6 +1983,14 @@ int main(int argc, const char * argv[]) {
                 opts.groupSize     = config.quantGroupSize;   // --quant-group
                 opts.sourceModelId = modelDir;
                 opts.lattice       = hasFlag(argc, argv, "--export-lattice");
+                opts.includeVision = !hasFlag(argc, argv, "--no-vision");
+                if (std::string sg = argValue(argc, argv, "--shard-gb"); !sg.empty()) {
+                    double gb = std::atof(sg.c_str());
+                    opts.shardMaxBytes = gb > 0.0 ? (size_t)(gb * 1024.0 * 1024.0 * 1024.0) : 0;
+                }
+                if (std::string gab = argValue(argc, argv, "--global-attn-bits"); !gab.empty()) {
+                    opts.globalAttnBits = std::atoi(gab.c_str());
+                }
                 if (opts.lattice) {
                     if (opts.bits != 4 || opts.groupSize != 32)
                         std::printf("  note: --export-lattice is defined at Q4 g32 (the QAT int4 lattice); overriding "
@@ -1978,8 +1998,11 @@ int main(int argc, const char * argv[]) {
                     opts.bits = 4; opts.groupSize = 32;
                 }
                 std::printf("== export .apml bundle ==\n  from : %s\n  to   : %s\n"
-                            "  bits=%d embed_bits=%d ple_bits=%d group=%d%s\n",
+                            "  bits=%d embed_bits=%d ple_bits=%d group=%d shard=%.1fGB vision=%s%s%s\n",
                             modelDir.c_str(), outPath.c_str(), opts.bits, opts.embedBits, opts.pleBits, opts.groupSize,
+                            (double)opts.shardMaxBytes / (1024.0 * 1024.0 * 1024.0),
+                            opts.includeVision ? "on" : "off",
+                            opts.globalAttnBits >= 0 ? (" global_attn_bits=" + std::to_string(opts.globalAttnBits)).c_str() : "",
                             opts.lattice ? "  lattice=qat-int4-g32" : "");
                 std::string err;
                 bool ok = es::exportQuantizedBundle(modelDir, outPath, opts, &err);

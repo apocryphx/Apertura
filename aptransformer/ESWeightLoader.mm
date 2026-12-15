@@ -1,8 +1,11 @@
 #include "ESWeightLoader.h"
 #include <map>
 #include <algorithm>
+#include <cstdint>
+#include <cstdio>
 
 #import <Foundation/Foundation.h>
+#import <CommonCrypto/CommonDigest.h>
 #include <set>
 #include <stdexcept>
 #include <vector>
@@ -18,6 +21,73 @@ static const std::string kEmbedVPrefix = "model.embed_vision.";
 // Vision tensors keep their path below `model.` (vision_tower.*, vision_embedder.*, embed_vision.*).
 static bool isVisionName(const std::string & n) {
     return n.rfind(kVisionPrefix, 0) == 0 || n.rfind(kVEmbedPrefix, 0) == 0 || n.rfind(kEmbedVPrefix, 0) == 0;
+}
+
+static bool isStrippedVisionName(const std::string & n) {
+    return n.rfind("vision_tower.", 0) == 0 || n.rfind("vision_embedder.", 0) == 0
+        || n.rfind("embed_vision.", 0) == 0;
+}
+
+// Fast (<2 ms even for 19 GB) content-derived SHA-256 over safetensors file headers +
+// optional config.json / quantization.json bytes. Rename-invariant and independent of
+// non-included modalities (so adding vision.safetensors never alters text_fingerprint).
+static std::string apSafetensorsHeaderFingerprint(const std::vector<std::string> & safetensorsPaths,
+                                                  NSData * configData,
+                                                  NSData * quantData) {
+    CC_SHA256_CTX ctx;
+    CC_SHA256_Init(&ctx);
+    const char * tag = "apertura-apml-fp-v1\n";
+    CC_SHA256_Update(&ctx, tag, (CC_LONG) std::strlen(tag));
+    if (configData.length > 0) {
+        CC_SHA256_Update(&ctx, configData.bytes, (CC_LONG) configData.length);
+    }
+    if (quantData.length > 0) {
+        CC_SHA256_Update(&ctx, quantData.bytes, (CC_LONG) quantData.length);
+    }
+    for (const std::string & p : safetensorsPaths) {
+        FILE * fp = std::fopen(p.c_str(), "rb");
+        if (!fp) continue;
+        uint64_t hlen = 0;
+        if (std::fread(&hlen, 1, 8, fp) == 8 && hlen > 0 && hlen <= (64ULL * 1024ULL * 1024ULL)) {
+            CC_SHA256_Update(&ctx, &hlen, 8);
+            std::vector<uint8_t> hdr((size_t) hlen);
+            if (std::fread(hdr.data(), 1, (size_t) hlen, fp) == (size_t) hlen) {
+                CC_SHA256_Update(&ctx, hdr.data(), (CC_LONG) hlen);
+            }
+        }
+        std::fclose(fp);
+    }
+    unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256_Final(digest, &ctx);
+    char hex[CC_SHA256_DIGEST_LENGTH * 2 + 1];
+    for (int i = 0; i < CC_SHA256_DIGEST_LENGTH; ++i)
+        std::snprintf(hex + i * 2, 3, "%02x", digest[i]);
+    hex[CC_SHA256_DIGEST_LENGTH * 2] = '\0';
+    return std::string(hex);
+}
+
+static bool apLayerIndexOf(const std::string & name, int & outLayer) {
+    if (name.rfind("layers.", 0) != 0) return false;
+    size_t dot = name.find('.', 7);
+    if (dot == std::string::npos || dot == 7) return false;
+    try {
+        outLayer = std::stoi(name.substr(7, dot - 7));
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+static bool apIsGlobalAttnProj(const std::string & name, const ESModelConfig & cfg) {
+    int layer = -1;
+    if (!apLayerIndexOf(name, layer) || layer < 0 || layer >= cfg.numHiddenLayers) return false;
+    if (cfg.isSliding(layer)) return false;
+    return name.find(".self_attn.") != std::string::npos &&
+           (name.size() >= 7 && name.compare(name.size() - 7, 7, ".weight") == 0) &&
+           (name.find("q_proj.weight") != std::string::npos ||
+            name.find("k_proj.weight") != std::string::npos ||
+            name.find("v_proj.weight") != std::string::npos ||
+            name.find("o_proj.weight") != std::string::npos);
 }
 
 ESWeightLoader::ESWeightLoader(const std::string & modelDir, const ESModelConfig & config) {
@@ -95,31 +165,126 @@ void ESWeightLoader::loadBundle(const std::string & packageDir, const ESModelCon
         NSString * dir = [NSString stringWithUTF8String:packageDir.c_str()];
         NSData * md = [NSData dataWithContentsOfFile:[dir stringByAppendingPathComponent:@"manifest.json"]];
         NSDictionary * manifest = md ? [NSJSONSerialization JSONObjectWithData:md options:0 error:nil] : nil;
-        if (!manifest)
+        if (![manifest isKindOfClass:NSDictionary.class])
             throw std::runtime_error("ESWeightLoader: missing/invalid manifest.json in bundle " + packageDir);
 
-        NSString * defId = manifest[@"default_variant"];
+        // Contract validation (BUNDLE.md §4): refuse unknown format_version, architecture,
+        // runtime, or quantization scheme rather than failing deep inside layer construction.
+        NSNumber * fmtVer = [manifest[@"format_version"] isKindOfClass:NSNumber.class]
+            ? manifest[@"format_version"] : nil;
+        if (!fmtVer || fmtVer.intValue != 1) {
+            throw std::runtime_error("ESWeightLoader: unsupported .apml format_version " +
+                (fmtVer ? std::to_string(fmtVer.intValue) : std::string("(missing)")) +
+                " in bundle " + packageDir);
+        }
+        NSString * arch = [manifest[@"architecture"] isKindOfClass:NSString.class]
+            ? manifest[@"architecture"] : nil;
+        if (arch.length && !([arch isEqualToString:@"gemma4"] || [arch isEqualToString:@"gemma4_text"])) {
+            throw std::runtime_error("ESWeightLoader: unsupported .apml architecture '" +
+                std::string(arch.UTF8String) + "' in bundle " + packageDir);
+        }
+
+        NSString * defId = [manifest[@"default_variant"] isKindOfClass:NSString.class]
+            ? manifest[@"default_variant"] : nil;
         NSDictionary * variant = nil;
-        for (NSDictionary * v in manifest[@"variants"]) {
-            if ([v[@"id"] isEqual:defId]) { variant = v; break; }
+        NSArray * variants = [manifest[@"variants"] isKindOfClass:NSArray.class] ? manifest[@"variants"] : nil;
+        for (id entry in variants) {
+            if ([entry isKindOfClass:NSDictionary.class] && [entry[@"id"] isEqual:defId]) {
+                variant = entry;
+                break;
+            }
         }
         if (!variant) throw std::runtime_error("ESWeightLoader: default_variant not found in manifest");
 
-        NSDictionary * q = variant[@"quantization"];
+        NSString * runtime = [variant[@"runtime"] isKindOfClass:NSString.class] ? variant[@"runtime"] : nil;
+        if (runtime.length && ![runtime isEqualToString:@"mlx"]) {
+            throw std::runtime_error("ESWeightLoader: unsupported .apml variant runtime '" +
+                std::string(runtime.UTF8String) + "' (expected 'mlx') in bundle " + packageDir);
+        }
+
+        NSDictionary * q = [variant[@"quantization"] isKindOfClass:NSDictionary.class]
+            ? variant[@"quantization"] : nil;
+        NSString * scheme = [q[@"scheme"] isKindOfClass:NSString.class] ? q[@"scheme"] : nil;
+        if (scheme.length && ![scheme isEqualToString:@"mlx-affine"]) {
+            throw std::runtime_error("ESWeightLoader: unsupported .apml quantization scheme '" +
+                std::string(scheme.UTF8String) + "' (expected 'mlx-affine') in bundle " + packageDir);
+        }
         bundleBits_      = [q[@"bits"] intValue];
         bundleGroupSize_ = [q[@"group_size"] intValue];
         bundleEmbedBits_ = [q[@"embed_bits"] intValue];
         bundlePleBits_   = [q[@"ple_bits"] intValue];   // absent in pre-ple bundles -> 0 (bf16 table)
         bundleLattice_   = q[@"lattice"] != nil;         // lattice-exact QAT recipe (2026-10-09)
 
-        NSString * vpath = variant[@"path"];  // e.g. "weights/mlx-q4"
-        for (NSString * f in variant[@"files"]) {
-            NSString * stPath = [[dir stringByAppendingPathComponent:vpath] stringByAppendingPathComponent:f];
-            auto loaded = mx::load_safetensors([stPath UTF8String]);
-            for (auto & kv : loaded.first) {
-                weights_.emplace(kv.first, kv.second);  // verbatim: packed u32 stays u32
+        NSString * vpath = [variant[@"path"] isKindOfClass:NSString.class] ? variant[@"path"] : nil;
+        NSArray * files = [variant[@"files"] isKindOfClass:NSArray.class] ? variant[@"files"] : nil;
+        if (!vpath.length || !files.count)
+            throw std::runtime_error("ESWeightLoader: variant missing path or files in manifest");
+        if ([[vpath pathComponents] containsObject:@".."] || [vpath isAbsolutePath])
+            throw std::runtime_error("ESWeightLoader: unsafe variant path '" + std::string(vpath.UTF8String) + "'");
+
+        NSString * variantFullDir = [dir stringByAppendingPathComponent:vpath];
+
+        // Load optional per-tensor quantization overrides from weights/<variant>/quantization.json.
+        NSData * qFileData = [NSData dataWithContentsOfFile:
+                              [variantFullDir stringByAppendingPathComponent:@"quantization.json"]];
+        if (qFileData) {
+            NSDictionary * qFile = [NSJSONSerialization JSONObjectWithData:qFileData options:0 error:nil];
+            NSDictionary * pt = [qFile[@"per_tensor"] isKindOfClass:NSDictionary.class]
+                ? qFile[@"per_tensor"] : nil;
+            for (id kObj in pt) {
+                if (![kObj isKindOfClass:NSString.class]) continue;
+                NSDictionary * spec = [pt[kObj] isKindOfClass:NSDictionary.class] ? pt[kObj] : nil;
+                if (!spec) continue;
+                int b = spec[@"bits"] ? [spec[@"bits"] intValue] : bundleBits_;
+                int g = spec[@"group_size"] ? [spec[@"group_size"] intValue] : bundleGroupSize_;
+                perTensorQuant_.emplace(std::string([(NSString *)kObj UTF8String]), QuantSpec{b, g});
             }
         }
+
+        auto loadFileList = [&](NSArray * list, std::vector<std::string> & outPaths) {
+            for (id fObj in list) {
+                if (![fObj isKindOfClass:NSString.class]) continue;
+                NSString * f = (NSString *) fObj;
+                if ([[f pathComponents] containsObject:@".."] || [f isAbsolutePath])
+                    throw std::runtime_error("ESWeightLoader: unsafe variant file '" + std::string(f.UTF8String) + "'");
+                NSString * stPath = [variantFullDir stringByAppendingPathComponent:f];
+                std::string pStr([stPath UTF8String]);
+                outPaths.push_back(pStr);
+                auto loaded = mx::load_safetensors(pStr);
+                for (auto & kv : loaded.first) {
+                    weights_.emplace(kv.first, kv.second);  // verbatim: packed u32 stays u32
+                }
+            }
+        };
+
+        std::vector<std::string> textPaths, visionPaths;
+        loadFileList(files, textPaths);
+
+        // Optional separate vision_files (v1.1): loaded iff config.hasVision() is true so
+        // text-only loads never map vision weights.
+        NSArray * visionFiles = [variant[@"vision_files"] isKindOfClass:NSArray.class]
+            ? variant[@"vision_files"] : nil;
+        if (visionFiles.count && config.hasVision()) {
+            loadFileList(visionFiles, visionPaths);
+        }
+
+        // Rename-invariant fingerprints: use manifest values when stamped, else compute in <2 ms.
+        NSString * tfp = [variant[@"text_fingerprint"] isKindOfClass:NSString.class]
+            ? variant[@"text_fingerprint"] : nil;
+        NSData * cfgData = [NSData dataWithContentsOfFile:[dir stringByAppendingPathComponent:@"config.json"]];
+        if (tfp.length) {
+            textFingerprint_ = std::string(tfp.UTF8String);
+        } else {
+            textFingerprint_ = apSafetensorsHeaderFingerprint(textPaths, cfgData, qFileData);
+        }
+        NSString * vfp = [variant[@"vision_fingerprint"] isKindOfClass:NSString.class]
+            ? variant[@"vision_fingerprint"] : nil;
+        if (vfp.length) {
+            visionFingerprint_ = std::string(vfp.UTF8String);
+        } else if (!visionPaths.empty()) {
+            visionFingerprint_ = apSafetensorsHeaderFingerprint(visionPaths, nil, nil);
+        }
+
         if (weights_.find("embed_tokens.weight") == weights_.end())
             throw std::runtime_error("ESWeightLoader: embed_tokens.weight missing in bundle " + packageDir);
     }
@@ -129,12 +294,19 @@ ESWeightLoader::QuantTriple ESWeightLoader::quantized(const std::string & name) 
     return { get(name), get(name + ".scales"), get(name + ".biases") };
 }
 
+ESWeightLoader::QuantSpec ESWeightLoader::quantSpecFor(const std::string & name, int defaultBits) const {
+    auto it = perTensorQuant_.find(name);
+    if (it != perTensorQuant_.end()) return it->second;
+    return { defaultBits, bundleGroupSize_ };
+}
+
 #pragma mark - Layer factories
 
 ESLinear esMakeLinear(const ESWeightLoader & w, const std::string & name, int quantBits, int groupSize) {
     if (w.hasQuantized(name)) {
         auto q = w.quantized(name);
-        return ESLinear(q.weight, q.scales, q.biases, w.bundleBits(), w.bundleGroupSize());
+        auto sp = w.quantSpecFor(name, w.bundleBits());
+        return ESLinear(q.weight, q.scales, q.biases, sp.bits, sp.groupSize);
     }
     return ESLinear(w.get(name), quantBits, groupSize);
 }
@@ -149,18 +321,18 @@ ESClippableLinear esMakeClippableLinear(const ESWeightLoader & w, const std::str
 ESEmbedding esMakeEmbedding(const ESWeightLoader & w, const std::string & name, int quantEmbedBits, int groupSize) {
     if (w.hasQuantized(name)) {
         auto q = w.quantized(name);
-        if (quantEmbedBits > 0 && quantEmbedBits != w.bundleEmbedBits() && !w.bundleLattice()) {
+        auto sp = w.quantSpecFor(name, w.bundleEmbedBits());
+        if (quantEmbedBits > 0 && quantEmbedBits != sp.bits && !w.bundleLattice()) {
             // Q4-head mode (roadmap P4) — never on a lattice-exact bundle (its head is exact already): re-quantize the bundle's packed embedding/LM head at the
             // requested width (--quant-embed N on a bundle). Dequant->requant from Q8 loses ~nothing
             // vs quantizing from bf16 (Q8's error is tiny against a Q4 bin). The head GEMV reads
             // ~1.50 GB (Q8) vs ~0.79 GB (Q4) per decode token -> ~1.5 ms/token (~+3% decode) for a
             // small top-1 cost — measured via --head-verify. Default (no flag) keeps the bundle's
             // head verbatim; quality-first stays Q8.
-            mx::array full = mx::dequantize(q.weight, q.scales, q.biases,
-                                            w.bundleGroupSize(), w.bundleEmbedBits());
-            return ESEmbedding(full, quantEmbedBits, w.bundleGroupSize());
+            mx::array full = mx::dequantize(q.weight, q.scales, q.biases, sp.groupSize, sp.bits);
+            return ESEmbedding(full, quantEmbedBits, sp.groupSize);
         }
-        return ESEmbedding(q.weight, q.scales, q.biases, w.bundleEmbedBits(), w.bundleGroupSize());
+        return ESEmbedding(q.weight, q.scales, q.biases, sp.bits, sp.groupSize);
     }
     return ESEmbedding(w.get(name), quantEmbedBits, groupSize);
 }
@@ -168,14 +340,14 @@ ESEmbedding esMakeEmbedding(const ESWeightLoader & w, const std::string & name, 
 ESEmbedding esMakePleTable(const ESWeightLoader & w, const std::string & name, int quantPleBits, int groupSize) {
     if (w.hasQuantized(name)) {
         auto q = w.quantized(name);
-        if (quantPleBits > 0 && quantPleBits != w.bundlePleBits() && !w.bundleLattice()) {
+        auto sp = w.quantSpecFor(name, w.bundlePleBits());
+        if (quantPleBits > 0 && quantPleBits != sp.bits && !w.bundleLattice()) {
             // Re-quantize the bundle's packed table (never on a lattice-exact bundle) at the requested width (--quant-ple N on a
             // bundle), same dequant->requant argument as the Q4-head path above.
-            mx::array full = mx::dequantize(q.weight, q.scales, q.biases,
-                                            w.bundleGroupSize(), w.bundlePleBits());
-            return ESEmbedding(full, quantPleBits, w.bundleGroupSize());
+            mx::array full = mx::dequantize(q.weight, q.scales, q.biases, sp.groupSize, sp.bits);
+            return ESEmbedding(full, quantPleBits, sp.groupSize);
         }
-        return ESEmbedding(q.weight, q.scales, q.biases, w.bundlePleBits(), w.bundleGroupSize());
+        return ESEmbedding(q.weight, q.scales, q.biases, sp.bits, sp.groupSize);
     }
     return ESEmbedding(w.get(name), quantPleBits, groupSize);
 }
@@ -185,8 +357,9 @@ ESExperts esMakeExperts(const ESWeightLoader & w, const std::string & gateUpName
     if (w.hasQuantized(gateUpName)) {
         auto g = w.quantized(gateUpName);
         auto d = w.quantized(downName);
+        auto sp = w.quantSpecFor(gateUpName, w.bundleBits());
         return ESExperts(g.weight, g.scales, g.biases, d.weight, d.scales, d.biases,
-                         w.bundleBits(), w.bundleGroupSize());
+                         sp.bits, sp.groupSize);
     }
     return ESExperts(w.get(gateUpName), w.get(downName), quantBits, groupSize);
 }
@@ -418,6 +591,44 @@ bool verifyLatticeBundle(const std::string & modelDir, const std::string & apml,
     }
 }
 
+// Normalize `source.model_id` / `source.revision` so published .apml manifests never leak
+// local filesystem paths or macOS usernames:
+//   - HF Hub cache paths (`.../models--<org>--<repo>/snapshots/<sha>`) -> `<org>/<repo>` + `<sha>`
+//   - Any other absolute/home path (`/Users/.../my-model`) -> basename (`my-model`)
+//   - Already-clean repo ids (`google/gemma-4-31b-it`) -> preserved verbatim.
+static std::pair<NSString *, NSString *> apNormalizeSourceProvenance(const std::string & rawModelId,
+                                                                     const std::string & rawRevision) {
+    NSString * mid = [NSString stringWithUTF8String:rawModelId.c_str()] ?: @"";
+    NSString * rev = [NSString stringWithUTF8String:rawRevision.c_str()] ?: @"";
+    mid = [mid stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    rev = [rev stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    while (mid.length > 1 && [mid hasSuffix:@"/"]) mid = [mid substringToIndex:mid.length - 1];
+
+    NSRange hfRange = [mid rangeOfString:@"models--"];
+    if (hfRange.location != NSNotFound) {
+        NSString * tail = [mid substringFromIndex:NSMaxRange(hfRange)];
+        NSArray<NSString *> * comps = [tail componentsSeparatedByString:@"/"];
+        NSString * slug = comps.firstObject ?: @"";
+        NSRange sep = [slug rangeOfString:@"--"];
+        if (sep.location != NSNotFound) {
+            NSString * org  = [slug substringToIndex:sep.location];
+            NSString * repo = [slug substringFromIndex:NSMaxRange(sep)];
+            if (org.length && repo.length) mid = [NSString stringWithFormat:@"%@/%@", org, repo];
+        } else if (slug.length) {
+            mid = slug;
+        }
+        if (rev.length == 0 && comps.count >= 3 && [comps[1] isEqualToString:@"snapshots"] && comps[2].length) {
+            rev = comps[2];
+        }
+        return {mid, rev};
+    }
+
+    if ([mid hasPrefix:@"/"] || [mid hasPrefix:@"~/"]) {
+        mid = mid.lastPathComponent ?: @"";
+    }
+    return {mid, rev};
+}
+
 bool exportQuantizedBundle(const std::string & modelDir,
                            const std::string & outPackagePath,
                            const ESBundleExportOptions & opts,
@@ -445,14 +656,17 @@ bool exportQuantizedBundle(const std::string & modelDir,
         constexpr double kLatticeAccept = 0.999;                         // near/total to trust the fit
 
         // Load bf16 weights. Parsed from the checkpoint so a vision_config brings the tower
-        // along (vision_tower.* / embed_vision.* stay bf16 — never quantized here).
+        // along (vision_tower.* / embed_vision.* stay bf16 and are written into a separate
+        // vision.safetensors file when opts.includeVision is true).
         ESModelConfig cfg;  // defaults: computeDtype == bfloat16
-        // A config.json the parser does not know (synthetic test checkpoints) keeps the defaults:
-        // the text tensors still export, there is just no vision tower to bring along.
         try { cfg = ESModelConfig::fromConfigJSON(modelDir + "/config.json"); cfg.computeDtype = mx::bfloat16; }
         catch (const std::exception &) { cfg = ESModelConfig(); }
-        bool hasVision = false;
-        std::unordered_map<std::string, mx::array> out;
+        if (!opts.includeVision) cfg.vision.present = false;
+
+        std::unordered_map<std::string, mx::array> textOut;
+        std::unordered_map<std::string, mx::array> visionOut;
+        std::vector<std::string> textBaseOrder;
+        std::map<std::string, ESWeightLoader::QuantSpec> perTensorOverrides;
         std::vector<mx::array> toEval;
         ESLatticeFit latticeAll;
         int latticeExactTensors = 0, latticeFallbackTensors = 0;
@@ -470,17 +684,23 @@ bool exportQuantizedBundle(const std::string & modelDir,
                 mx::array w = it->second;
                 src.erase(it);
                 int b = 0;
-                bool isEmbed  = name == "embed_tokens.weight";
-                bool isPle    = name == "embed_tokens_per_layer.weight";  // elastic PLE table
-                bool isVision = name.rfind("vision_tower.", 0) == 0 || name.rfind("vision_embedder.", 0) == 0
-                             || name.rfind("embed_vision.", 0) == 0;
-                if (isVision) hasVision = true;
-                if (isVision)     b = 0;                                 // tower stays bf16
-                else if (isEmbed) b = opts.embedBits;
-                else if (isPle)   b = opts.pleBits;
+                bool isEmbed      = name == "embed_tokens.weight";
+                bool isPle        = name == "embed_tokens_per_layer.weight";  // elastic PLE table
+                bool isVision     = isStrippedVisionName(name);
+                bool isGlobalAttn = (opts.globalAttnBits >= 0) && apIsGlobalAttnProj(name, cfg);
+                if (isVision) {
+                    if (!opts.includeVision) continue;
+                    mx::eval(w);
+                    visionOut.emplace(name, w);
+                    continue;
+                }
+                textBaseOrder.push_back(name);
+                if (isEmbed)           b = opts.embedBits;
+                else if (isPle)        b = opts.pleBits;
+                else if (isGlobalAttn) b = opts.globalAttnBits;
                 else if (octIsLayerProjQuant(name)) b = bits;
 
-                if (b > 0 && opts.lattice) {
+                if (b > 0 && opts.lattice && !isGlobalAttn) {
                     // Lattice-exact when the tensor is on the grid; otherwise the affine recipe at
                     // the requested bits (group 32). Evaluated per tensor to bound f32 temporaries.
                     ESLatticeFit f;
@@ -493,28 +713,35 @@ bool exportQuantizedBundle(const std::string & modelDir,
                         latticeFallbackTensors++;
                         fallbackNames.push_back(name);
                         parts = mx::quantize(w, groupSize, b);
+                        if (!isEmbed && !isPle && b != bits) {
+                            perTensorOverrides.emplace(name, ESWeightLoader::QuantSpec{b, groupSize});
+                        }
                     }
                     latticeAll.total += f.total; latticeAll.exact += f.exact; latticeAll.near += f.near;
                     latticeAll.maxAbsErr = std::max(latticeAll.maxAbsErr, f.maxAbsErr);
                     mx::eval(parts);
-                    out.emplace(name, parts[0]);
-                    out.emplace(name + ".scales", parts[1]);
-                    out.emplace(name + ".biases", parts[2]);
+                    textOut.emplace(name, parts[0]);
+                    textOut.emplace(name + ".scales", parts[1]);
+                    textOut.emplace(name + ".biases", parts[2]);
                 } else if (b > 0) {
                     std::vector<mx::array> parts = mx::quantize(w, groupSize, b);  // {w_q, scales, biases}
-                    out.emplace(name, parts[0]);
-                    out.emplace(name + ".scales", parts[1]);
-                    out.emplace(name + ".biases", parts[2]);
+                    textOut.emplace(name, parts[0]);
+                    textOut.emplace(name + ".scales", parts[1]);
+                    textOut.emplace(name + ".biases", parts[2]);
+                    if (isGlobalAttn && b != bits) {
+                        perTensorOverrides.emplace(name, ESWeightLoader::QuantSpec{b, groupSize});
+                    }
                     toEval.push_back(parts[0]); toEval.push_back(parts[1]); toEval.push_back(parts[2]);
                 } else {
                     mx::eval(w);
-                    out.emplace(name, w);
+                    textOut.emplace(name, w);
                 }
             }
             mx::eval(toEval);
         } catch (const std::exception & e) {
             return fail(std::string("weight load/quantize failed: ") + e.what());
         }
+        const bool hasVision = !visionOut.empty();
         if (opts.lattice) {
             std::printf("  lattice: %d tensors exact, %d fallback (affine g32); weights on-lattice "
                         "exact %.4f%%, within 1 ulp %.4f%%, max|err| %.3e\n",
@@ -527,17 +754,34 @@ bool exportQuantizedBundle(const std::string & modelDir,
                 std::printf("  lattice: PLE table on the grid -> stored exact at 4 bits (ple_bits=4)\n");
         }
 
-        // Assemble the package in a temp dir, then move it into place atomically.
-        NSString * tmpRoot = [NSTemporaryDirectory() stringByAppendingPathComponent:
-                              [@"apml-" stringByAppendingString:[[NSUUID UUID] UUIDString]]];
+        // Assemble the package in a hidden sibling directory on the SAME volume as `outPath`
+        // so the final move/replace is a true O(1) atomic rename even on external SSDs, and
+        // clean up the temp directory automatically on any error path.
+        NSString * outPath = [[NSString stringWithUTF8String:outPackagePath.c_str()] stringByStandardizingPath];
+        NSString * parentDir = [outPath stringByDeletingLastPathComponent];
+        if (!parentDir.length) parentDir = @".";
+        NSError * ferr = nil;
+        if (![fm createDirectoryAtPath:parentDir withIntermediateDirectories:YES attributes:nil error:&ferr])
+            return fail(std::string("mkdir parent dir failed: ") + ferr.localizedDescription.UTF8String);
+
+        NSString * tmpRoot = [parentDir stringByAppendingPathComponent:
+                              [@".apml-tmp-" stringByAppendingString:[[NSUUID UUID] UUIDString]]];
+        struct TempDirGuard {
+            NSFileManager * fm;
+            NSString * path;
+            bool armed = true;
+            ~TempDirGuard() { if (armed && path.length) [fm removeItemAtPath:path error:nil]; }
+        } tmpGuard{fm, tmpRoot, true};
+
         NSString * variant = [NSString stringWithUTF8String:opts.variantId.c_str()];
         NSString * variantDir = [[tmpRoot stringByAppendingPathComponent:@"weights"]
                                  stringByAppendingPathComponent:variant];
-        NSError * ferr = nil;
         if (![fm createDirectoryAtPath:variantDir withIntermediateDirectories:YES attributes:nil error:&ferr])
             return fail(std::string("mkdir temp package failed: ") + ferr.localizedDescription.UTF8String);
 
-        // Weights.
+        // Text weights: shard into ~4 GiB files (`text-00001-of-0000N.safetensors`) when total
+        // exceeds `opts.shardMaxBytes` (keeping each base tensor + .scales + .biases together),
+        // or write a single `model.safetensors` below the threshold.
         std::unordered_map<std::string, std::string> meta = {
             {"apertura.kind", "apertura-model"},
             {"apertura.bits", std::to_string(bits)},
@@ -546,49 +790,155 @@ bool exportQuantizedBundle(const std::string & modelDir,
             {"apertura.ple_bits", std::to_string(pleBitsOut)},
         };
         if (opts.lattice) meta.emplace("apertura.lattice", "qat-int4-g32");
-        std::string stPath = [[variantDir stringByAppendingPathComponent:@"model.safetensors"] UTF8String];
+
+        auto groupBytes = [&](const std::string & base) -> size_t {
+            size_t nb = 0;
+            if (auto it = textOut.find(base); it != textOut.end()) nb += it->second.nbytes();
+            if (auto it = textOut.find(base + ".scales"); it != textOut.end()) nb += it->second.nbytes();
+            if (auto it = textOut.find(base + ".biases"); it != textOut.end()) nb += it->second.nbytes();
+            return nb;
+        };
+        size_t totalTextBytes = 0;
+        for (const std::string & base : textBaseOrder) totalTextBytes += groupBytes(base);
+
+        NSMutableArray<NSString *> * textFileNames = [NSMutableArray array];
+        std::vector<std::string> textFilePaths;
+        unsigned long long approxBytes = 0;
+        auto addFileSize = [&](NSString * p) {
+            NSDictionary * attrs = [fm attributesOfItemAtPath:p error:nil];
+            approxBytes += [attrs[NSFileSize] unsignedLongLongValue];
+        };
+
         try {
-            mx::save_safetensors(stPath, out, meta);
+            if (opts.shardMaxBytes > 0 && totalTextBytes > opts.shardMaxBytes) {
+                std::vector<std::vector<std::string>> shards;
+                size_t curBytes = 0;
+                for (const std::string & base : textBaseOrder) {
+                    size_t gb = groupBytes(base);
+                    if (shards.empty() || (curBytes > 0 && curBytes + gb > opts.shardMaxBytes)) {
+                        shards.emplace_back();
+                        curBytes = 0;
+                    }
+                    shards.back().push_back(base);
+                    curBytes += gb;
+                }
+                const int nShards = (int) shards.size();
+                for (int si = 0; si < nShards; ++si) {
+                    char fname[64];
+                    std::snprintf(fname, sizeof(fname), "text-%05d-of-%05d.safetensors", si + 1, nShards);
+                    NSString * fn = @(fname);
+                    NSString * full = [variantDir stringByAppendingPathComponent:fn];
+                    std::unordered_map<std::string, mx::array> shardMap;
+                    for (const std::string & base : shards[si]) {
+                        for (const std::string & k : {base, base + ".scales", base + ".biases"}) {
+                            auto it = textOut.find(k);
+                            if (it != textOut.end()) shardMap.emplace(k, it->second);
+                        }
+                    }
+                    mx::save_safetensors([full UTF8String], shardMap, meta);
+                    [textFileNames addObject:fn];
+                    textFilePaths.push_back([full UTF8String]);
+                    addFileSize(full);
+                }
+            } else {
+                NSString * full = [variantDir stringByAppendingPathComponent:@"model.safetensors"];
+                mx::save_safetensors([full UTF8String], textOut, meta);
+                [textFileNames addObject:@"model.safetensors"];
+                textFilePaths.push_back([full UTF8String]);
+                addFileSize(full);
+            }
         } catch (const std::exception & e) {
-            return fail(std::string("save_safetensors failed: ") + e.what());
+            return fail(std::string("save_safetensors (text) failed: ") + e.what());
         }
 
-        // quantization.json (alongside the weights).
-        NSMutableDictionary * quant = [@{ @"scheme": @"mlx-affine",
-                                          @"bits": @(bits),
-                                          @"group_size": @(groupSize),
-                                          @"embed_bits": @(embedBitsOut),
-                                          @"ple_bits": @(pleBitsOut) } mutableCopy];
+        // Separate vision weights (`vision.safetensors`, bf16) when present.
+        NSMutableArray<NSString *> * visionFileNames = [NSMutableArray array];
+        std::vector<std::string> visionFilePaths;
+        if (hasVision) {
+            NSString * vFull = [variantDir stringByAppendingPathComponent:@"vision.safetensors"];
+            std::unordered_map<std::string, std::string> vmeta = {
+                {"apertura.kind", "apertura-vision"},
+                {"apertura.precision", "bf16"},
+            };
+            try {
+                mx::save_safetensors([vFull UTF8String], visionOut, vmeta);
+            } catch (const std::exception & e) {
+                return fail(std::string("save_safetensors (vision) failed: ") + e.what());
+            }
+            [visionFileNames addObject:@"vision.safetensors"];
+            visionFilePaths.push_back([vFull UTF8String]);
+            addFileSize(vFull);
+        }
+
+        // Detailed quantization.json (alongside weights: defaults + lattice stats + per_tensor).
+        NSMutableDictionary * quantDetail = [@{ @"scheme": @"mlx-affine",
+                                                @"bits": @(bits),
+                                                @"group_size": @(groupSize),
+                                                @"embed_bits": @(embedBitsOut),
+                                                @"ple_bits": @(pleBitsOut) } mutableCopy];
         if (opts.lattice) {
-            // Provenance of the exact recipe: the scales ARE the trained q4_0 steps. Loaders
-            // ignore these keys (the tensors are ordinary mlx-affine g32).
-            quant[@"lattice"] = @"qat-int4-g32";
-            quant[@"lattice_exact_tensors"]    = @(latticeExactTensors);
-            quant[@"lattice_fallback_tensors"] = @(latticeFallbackTensors);
-            quant[@"lattice_exact_weights_pct"] = @(100.0 * latticeAll.exactFrac());
-            quant[@"lattice_near_weights_pct"]  = @(100.0 * latticeAll.nearFrac());
+            quantDetail[@"lattice"] = @"qat-int4-g32";
+            quantDetail[@"lattice_exact_tensors"]    = @(latticeExactTensors);
+            quantDetail[@"lattice_fallback_tensors"] = @(latticeFallbackTensors);
+            quantDetail[@"lattice_exact_weights_pct"] = @(100.0 * latticeAll.exactFrac());
+            quantDetail[@"lattice_near_weights_pct"]  = @(100.0 * latticeAll.nearFrac());
         }
-        [[NSJSONSerialization dataWithJSONObject:quant options:NSJSONWritingPrettyPrinted error:nil]
-            writeToFile:[variantDir stringByAppendingPathComponent:@"quantization.json"] atomically:YES];
+        if (!perTensorOverrides.empty()) {
+            NSMutableDictionary * ptDict = [NSMutableDictionary dictionaryWithCapacity:perTensorOverrides.size()];
+            for (const auto & kv : perTensorOverrides) {
+                ptDict[@(kv.first.c_str())] = @{ @"bits": @(kv.second.bits),
+                                                 @"group_size": @(kv.second.groupSize) };
+            }
+            quantDetail[@"per_tensor"] = ptDict;
+        }
+        NSData * quantDetailData = [NSJSONSerialization dataWithJSONObject:quantDetail
+                                                                   options:NSJSONWritingPrettyPrinted error:nil];
+        [quantDetailData writeToFile:[variantDir stringByAppendingPathComponent:@"quantization.json"] atomically:YES];
 
-        // manifest.json (the self-describing trust anchor).
+        // Concise summary inside manifest.json (keeps manifest clean; details live in quantization.json).
+        NSMutableDictionary * quantSummary = [@{ @"scheme": @"mlx-affine",
+                                                 @"bits": @(bits),
+                                                 @"group_size": @(groupSize),
+                                                 @"embed_bits": @(embedBitsOut),
+                                                 @"ple_bits": @(pleBitsOut) } mutableCopy];
+        if (opts.lattice) quantSummary[@"lattice"] = @"qat-int4-g32";
+        if (!perTensorOverrides.empty()) quantSummary[@"mixed_precision"] = @YES;
+
+        // Split rename-invariant fingerprints.
+        std::string textFp = apSafetensorsHeaderFingerprint(textFilePaths, configData, quantDetailData);
+        std::string visionFp = hasVision ? apSafetensorsHeaderFingerprint(visionFilePaths, nil, nil) : "";
+
+        // ISO-8601 UTC creation stamp + bundle stem name.
+        NSISO8601DateFormatter * iso = [[NSISO8601DateFormatter alloc] init];
+        NSString * createdStr = [iso stringFromDate:[NSDate date]] ?: @"";
+        NSString * bundleName = [[outPath lastPathComponent] stringByDeletingPathExtension];
+
         NSMutableDictionary * variantEntry = [@{
             @"id": variant, @"runtime": @"mlx",
             @"path": [@"weights/" stringByAppendingString:variant],
             @"precision": [NSString stringWithFormat:@"q%d", bits],
-            @"quantization": quant,
-            @"files": @[@"model.safetensors"],
+            @"quantization": quantSummary,
+            @"files": textFileNames,
+            @"text_fingerprint": @(textFp.c_str()),
+            @"approx_bytes": @(approxBytes),
         } mutableCopy];
+        if (hasVision) {
+            variantEntry[@"vision_files"] = visionFileNames;
+            variantEntry[@"vision_fingerprint"] = @(visionFp.c_str());
+        }
+
+        auto [normModelId, normRevision] = apNormalizeSourceProvenance(opts.sourceModelId, opts.sourceRevision);
         NSMutableDictionary * manifest = [@{
             @"format_version": @1,
             @"kind": @"apertura-model",
+            @"name": bundleName.length ? bundleName : @"apertura-model",
+            @"created": createdStr,
             @"architecture": architecture,
-            // What the bundle can take: "vision" iff the tower was exported (APModel pre-flight).
             @"modalities": hasVision ? @[@"text", @"vision"] : @[@"text"],
             @"config": @"config.json",
             @"tokenizer": @{ @"file": @"tokenizer.json", @"kind": @"huggingface-tokenizers" },
-            @"source": @{ @"model_id": [NSString stringWithUTF8String:opts.sourceModelId.c_str()],
-                          @"revision": [NSString stringWithUTF8String:opts.sourceRevision.c_str()] },
+            @"source": @{ @"model_id": normModelId,
+                          @"revision": normRevision },
             @"default_variant": variant,
             @"variants": @[variantEntry],
         } mutableCopy];
@@ -605,12 +955,9 @@ bool exportQuantizedBundle(const std::string & modelDir,
         octCopyIfPresent(fm, dir, tmpRoot, @"chat_template.jinja");
         octCopyIfPresent(fm, dir, tmpRoot, @"generation_config.json");
 
-        // Move into place atomically (replace if a package already exists there).
-        NSString * outPath = [NSString stringWithUTF8String:outPackagePath.c_str()];
+        // Move into place atomically (same volume -> rename, never a 19 GB cross-volume copy).
         NSURL * tmpURL = [NSURL fileURLWithPath:tmpRoot];
         NSURL * outURL = [NSURL fileURLWithPath:outPath];
-        [fm createDirectoryAtPath:[outPath stringByDeletingLastPathComponent]
-            withIntermediateDirectories:YES attributes:nil error:nil];
         if ([fm fileExistsAtPath:outPath]) {
             if (![fm replaceItemAtURL:outURL withItemAtURL:tmpURL backupItemName:nil
                               options:0 resultingItemURL:nil error:&ferr])
@@ -618,6 +965,129 @@ bool exportQuantizedBundle(const std::string & modelDir,
         } else if (![fm moveItemAtURL:tmpURL toURL:outURL error:&ferr]) {
             return fail(std::string("move into place failed: ") + ferr.localizedDescription.UTF8String);
         }
+        tmpGuard.armed = false;
+        return true;
+    }
+}
+
+bool attachVisionToBundle(const std::string & hfModelDir,
+                          const std::string & bundlePath,
+                          std::string * error) {
+    auto fail = [&](const std::string & msg) { if (error) *error = msg; return false; };
+    @autoreleasepool {
+        NSFileManager * fm = [NSFileManager defaultManager];
+        NSString * bdir = [[NSString stringWithUTF8String:bundlePath.c_str()] stringByStandardizingPath];
+        NSString * mPath = [bdir stringByAppendingPathComponent:@"manifest.json"];
+        NSData * md = [NSData dataWithContentsOfFile:mPath];
+        NSDictionary * manifestIn = md ? [NSJSONSerialization JSONObjectWithData:md options:0 error:nil] : nil;
+        if (![manifestIn isKindOfClass:NSDictionary.class] || ![manifestIn[@"kind"] isEqual:@"apertura-model"])
+            return fail("attachVisionToBundle: not a valid .apml bundle at " + bundlePath);
+
+        NSString * defId = manifestIn[@"default_variant"];
+        NSArray * variantsIn = [manifestIn[@"variants"] isKindOfClass:NSArray.class] ? manifestIn[@"variants"] : nil;
+        NSInteger defIdx = NSNotFound;
+        for (NSInteger i = 0; i < (NSInteger)variantsIn.count; ++i) {
+            if ([variantsIn[i][@"id"] isEqual:defId]) { defIdx = i; break; }
+        }
+        if (defIdx == NSNotFound) return fail("attachVisionToBundle: default_variant not found in manifest");
+        NSDictionary * vIn = variantsIn[defIdx];
+        NSString * vpath = vIn[@"path"];
+        if (![vpath isKindOfClass:NSString.class] || !vpath.length)
+            return fail("attachVisionToBundle: variant missing path");
+
+        // Extract ONLY vision tensors from hfModelDir (never loading text shards!).
+        NSString * hdir = [NSString stringWithUTF8String:hfModelDir.c_str()];
+        NSData * idxData = [NSData dataWithContentsOfFile:[hdir stringByAppendingPathComponent:@"model.safetensors.index.json"]];
+        std::set<std::string> shards;
+        if (idxData) {
+            NSDictionary * wmap = [NSJSONSerialization JSONObjectWithData:idxData options:0 error:nil][@"weight_map"];
+            for (NSString * wname in wmap) {
+                std::string n([wname UTF8String]);
+                if (isVisionName(n)) shards.insert([wmap[wname] UTF8String]);
+            }
+        } else {
+            shards.insert("model.safetensors");
+        }
+        if (shards.empty()) return fail("attachVisionToBundle: no vision tensors found in " + hfModelDir);
+
+        std::unordered_map<std::string, mx::array> visionOut;
+        try {
+            for (const std::string & shard : shards) {
+                NSString * sp = [hdir stringByAppendingPathComponent:@(shard.c_str())];
+                auto loaded = mx::load_safetensors([sp UTF8String]);
+                for (auto & kv : loaded.first) {
+                    if (!isVisionName(kv.first)) continue;
+                    std::string key = kv.first.substr(kModelPrefix.size());
+                    mx::array t = mx::astype(kv.second, mx::bfloat16);
+                    mx::eval(t);
+                    visionOut.emplace(std::move(key), std::move(t));
+                }
+            }
+        } catch (const std::exception & e) {
+            return fail(std::string("attachVisionToBundle: failed reading vision weights: ") + e.what());
+        }
+        if (visionOut.empty()) return fail("attachVisionToBundle: zero vision tensors extracted from " + hfModelDir);
+
+        // Write vision.safetensors atomically via sibling temp inside weights/<variant>/.
+        NSString * variantDir = [bdir stringByAppendingPathComponent:vpath];
+        NSString * finalVPath = [variantDir stringByAppendingPathComponent:@"vision.safetensors"];
+        NSString * tmpVPath   = [variantDir stringByAppendingPathComponent:
+                                 [NSString stringWithFormat:@".tmp-%@-vision.safetensors", [[NSUUID UUID] UUIDString]]];
+        std::unordered_map<std::string, std::string> vmeta = {
+            {"apertura.kind", "apertura-vision"},
+            {"apertura.precision", "bf16"},
+        };
+        try {
+            mx::save_safetensors([tmpVPath UTF8String], visionOut, vmeta);
+        } catch (const std::exception & e) {
+            [fm removeItemAtPath:tmpVPath error:nil];
+            return fail(std::string("attachVisionToBundle: save_safetensors failed: ") + e.what());
+        }
+        NSError * ferr = nil;
+        if ([fm fileExistsAtPath:finalVPath]) {
+            if (![fm replaceItemAtURL:[NSURL fileURLWithPath:finalVPath]
+                        withItemAtURL:[NSURL fileURLWithPath:tmpVPath]
+                       backupItemName:nil options:0 resultingItemURL:nil error:&ferr]) {
+                [fm removeItemAtPath:tmpVPath error:nil];
+                return fail(std::string("attachVisionToBundle: replace failed: ") + ferr.localizedDescription.UTF8String);
+            }
+        } else if (![fm moveItemAtPath:tmpVPath toPath:finalVPath error:&ferr]) {
+            [fm removeItemAtPath:tmpVPath error:nil];
+            return fail(std::string("attachVisionToBundle: move failed: ") + ferr.localizedDescription.UTF8String);
+        }
+
+        // Compute fingerprints + updated approx_bytes without touching text files.
+        std::vector<std::string> textPaths;
+        unsigned long long totalBytes = 0;
+        for (id fObj in (NSArray *)vIn[@"files"]) {
+            if (![fObj isKindOfClass:NSString.class]) continue;
+            NSString * p = [variantDir stringByAppendingPathComponent:(NSString *)fObj];
+            textPaths.push_back([p UTF8String]);
+            totalBytes += [[fm attributesOfItemAtPath:p error:nil][NSFileSize] unsignedLongLongValue];
+        }
+        totalBytes += [[fm attributesOfItemAtPath:finalVPath error:nil][NSFileSize] unsignedLongLongValue];
+
+        NSData * cfgData = [NSData dataWithContentsOfFile:[bdir stringByAppendingPathComponent:@"config.json"]];
+        NSData * qData   = [NSData dataWithContentsOfFile:[variantDir stringByAppendingPathComponent:@"quantization.json"]];
+        std::string textFp   = apSafetensorsHeaderFingerprint(textPaths, cfgData, qData);
+        std::string visionFp = apSafetensorsHeaderFingerprint({[finalVPath UTF8String]}, nil, nil);
+
+        NSMutableDictionary * manifestOut = [manifestIn mutableCopy];
+        NSMutableArray * variantsOut = [variantsIn mutableCopy];
+        NSMutableDictionary * vOut = [vIn mutableCopy];
+        vOut[@"vision_files"] = @[@"vision.safetensors"];
+        vOut[@"vision_fingerprint"] = @(visionFp.c_str());
+        if (![vOut[@"text_fingerprint"] isKindOfClass:NSString.class])
+            vOut[@"text_fingerprint"] = @(textFp.c_str());
+        vOut[@"approx_bytes"] = @(totalBytes);
+        variantsOut[defIdx] = vOut;
+        manifestOut[@"variants"] = variantsOut;
+        manifestOut[@"modalities"] = @[@"text", @"vision"];
+
+        NSData * mOutData = [NSJSONSerialization dataWithJSONObject:manifestOut
+                                                            options:NSJSONWritingPrettyPrinted error:&ferr];
+        if (!mOutData || ![mOutData writeToFile:mPath atomically:YES])
+            return fail("attachVisionToBundle: failed writing updated manifest.json");
         return true;
     }
 }

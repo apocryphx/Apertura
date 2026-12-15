@@ -82,20 +82,40 @@ mx::array ESGemma4TextForCausalLM::lastLogits(const std::vector<int> & tokens, E
     // communicate through it); cache-less callers keep the single forward.
     const int chunk = config_.prefillChunk, seq = (int) tokens.size();
     if (chunk > 0 && cache && seq > chunk) {
-        int done = 0;
-        while (seq - done > chunk) {
-            std::vector<int> part(tokens.begin() + done, tokens.begin() + done + chunk);
-            ESSoftTokens partSoft = soft ? soft->slice(done, done + chunk) : ESSoftTokens();
-            mx::array h = model_.forward(part, cache, pastLen + done, /*lastOnly=*/true, /*cacheOnly=*/true,
-                                         soft ? &partSoft : nullptr);
-            mx::eval(h);
-            done += chunk;
+        // Extract contiguous image soft-token runs `[rs, re)` so chunk boundaries never split
+        // an image block across two forwards (which would break Gemma-4's bidirectional
+        // within-image attention mask).
+        std::vector<std::pair<int, int>> softRuns;
+        if (soft && !soft->empty()) {
+            int rs = soft->positions[0], prev = rs;
+            for (size_t i = 1; i < soft->positions.size(); ++i) {
+                int p = soft->positions[i];
+                if (p == prev + 1) { prev = p; }
+                else { softRuns.push_back({rs, prev + 1}); rs = prev = p; }
+            }
+            softRuns.push_back({rs, prev + 1});
         }
-        std::vector<int> tail(tokens.begin() + done, tokens.end());
-        ESSoftTokens tailSoft = soft ? soft->slice(done, seq) : ESSoftTokens();
-        mx::array hidden = model_.forward(tail, cache, pastLen + done, /*lastOnly=*/true, /*cacheOnly=*/false,
-                                          soft ? &tailSoft : nullptr);
-        return projectLast(model_, softcap_, hidden);
+        int done = 0;
+        while (done < seq) {
+            int end = std::min(done + chunk, seq);
+            for (const auto & run : softRuns) {
+                if (run.first < end && end < run.second) {
+                    // Straddling an image run: cut cleanly before it when possible, else extend
+                    // to keep the entire image (e.g. 560/1120 budget > chunk) atomic in one forward.
+                    end = (run.first > done) ? run.first : run.second;
+                    break;
+                }
+            }
+            std::vector<int> part(tokens.begin() + done, tokens.begin() + end);
+            ESSoftTokens partSoft = soft ? soft->slice(done, end) : ESSoftTokens();
+            const bool isTail = (end >= seq);
+            mx::array h = model_.forward(part, cache, pastLen + done,
+                                         /*lastOnly=*/true, /*cacheOnly=*/!isTail,
+                                         (soft && !partSoft.empty()) ? &partSoft : nullptr);
+            if (isTail) return projectLast(model_, softcap_, h);
+            mx::eval(h);
+            done = end;
+        }
     }
     // Full stack, cache filled; only the last row is read (lastOnly lets elastic models skip the
     // shared-KV layers for the other positions).
