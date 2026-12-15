@@ -11,6 +11,7 @@
 //  granularity).
 #import <AperturaKit/APSession.h>
 #import <AperturaKit/APModel.h>
+#import <AperturaKit/APMemoryBank.h>
 
 NS_ASSUME_NONNULL_BEGIN
 
@@ -90,6 +91,51 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)restoreCheckpointForSessionID:(NSUUID *)sessionID
                              messages:(NSArray<APMessage *> *)messages
                            completion:(void (^)(NSError *_Nullable error))completion;
+
+@end
+
+#pragma mark - Palimpsest Memory Bank
+
+//  Implemented in APLocalSession+Memory.mm.
+@interface APLocalSession (PalimpsestMemory)
+
+/// YES when the loaded model runs with global raw-K caching (APGlobalKVCacheModeRaw or RawQ8),
+/// which is required to attach or encode into an APMemoryBank.
+@property (readonly) BOOL supportsMemoryBank;
+
+/// Optional Palimpsest Memory Bank attached to this session. Active stones (pinned Bedrock +
+/// explicitly summoned) are attended natively by the 10 global layers during prefill and decode.
+/// Persona priming temporarily detaches the bank so persona snapshots stay byte-identical.
+@property (nonatomic, strong, nullable) APMemoryBank *memoryBank;
+
+/// Encode one stone in this primed session's current frame (e.g. Isolde's persona frame) via
+/// markRewindPoint -> prefill -> extract 10 global-layer kRaw slices -> rewindToMark, and seal
+/// it into `bank`. The live session cache returns cleanly to its pre-encode state.
+- (void)encodeMemoryStoneWithID:(NSString *)stoneID
+                          title:(NSString *)title
+                           text:(NSString *)text
+                         pinned:(BOOL)pinned
+                           beta:(float)beta
+                       intoBank:(APMemoryBank *)bank
+                     completion:(void (^)(APMemoryStoneInfo *_Nullable stone,
+                                          NSError *_Nullable error))completion;
+
+/// Blocking convenience variant of encodeMemoryStoneWithID:...
+- (nullable APMemoryStoneInfo *)encodeMemoryStoneWithID:(NSString *)stoneID
+                                                  title:(NSString *)title
+                                                   text:(NSString *)text
+                                                 pinned:(BOOL)pinned
+                                                   beta:(float)beta
+                                               intoBank:(APMemoryBank *)bank
+                                                  error:(NSError **)error;
+
+/// Persist the session's attached memory bank on the engine thread (thread-safe for MLX).
+- (BOOL)saveMemoryBankToURL:(NSURL *)url error:(NSError **)error;
+
+/// Build "The Key" (🗝️) glyph-call syntax bound weakly to this session's current memoryBank,
+/// enabling mid-turn self-summoning (🌀), bank index inspection (🏛️), on-demand Verithrae
+/// Mirror telemetry (⟁), and volitional release (🌊). Returns nil when `supportsMemoryBank` is NO.
+- (nullable APGlyphCallSyntax *)palimpsestKeySyntax;
 
 @end
 

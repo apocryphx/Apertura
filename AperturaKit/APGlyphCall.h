@@ -58,8 +58,10 @@ NS_ASSUME_NONNULL_BEGIN
                                                       intent:(NSString *)intent;
 
 /// A paragraph for the system turn that teaches the syntax: the form, each modulation
-/// and its meaning, and the tool's own description.
+/// and its meaning, and the tool's own description. Set `customPromptNote` to override
+/// the default wording (for example, inward-facing Palimpsest memory syntax vs The Eye).
 @property (readonly) NSString *promptNote;
+@property (nullable, copy) NSString *customPromptNote;
 
 /// A glyph with variation selectors removed — the comparison form.
 + (NSString *)normalizedGlyph:(NSString *)glyph;
@@ -72,9 +74,11 @@ NS_ASSUME_NONNULL_BEGIN
 @interface APGlyphScanEvent : NSObject
 /// Text to show (nil for a call).
 @property (nullable, readonly, copy) NSString *text;
-/// A call: the modulation glyph as written, and the bracketed intent, trimmed.
+/// A call: the modulation glyph as written, the bracketed intent (trimmed), and the
+/// syntax that matched (for multi-syntax scanners).
 @property (nullable, readonly, copy) NSString *glyph;
 @property (nullable, readonly, copy) NSString *intent;
+@property (nullable, readonly, strong) APGlyphCallSyntax *syntax;
 @property (readonly) BOOL isCall;
 @end
 
@@ -99,6 +103,9 @@ NS_ASSUME_NONNULL_BEGIN
 @interface APGlyphCallScanner : NSObject
 
 - (instancetype)initWithSyntax:(APGlyphCallSyntax *)syntax;
+/// Multi-syntax scanner: recognizes any of `syntaxes` (e.g. The Eye 👁️ + The Key 🗝️).
+/// Each call event carries its matched `syntax`.
+- (instancetype)initWithSyntaxes:(NSArray<APGlyphCallSyntax *> *)syntaxes;
 
 /// Consume the next piece of answer text; returns what can be released now.
 - (NSArray<APGlyphScanEvent *> *)feed:(NSString *)text;

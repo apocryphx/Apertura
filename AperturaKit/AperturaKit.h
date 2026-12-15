@@ -30,5 +30,6 @@ FOUNDATION_EXPORT const unsigned char AperturaKitVersionString[];
 #import <AperturaKit/APGlyphCall.h>
 #import <AperturaKit/APAnthropicResearchTool.h>
 #import <AperturaKit/APSession.h>
+#import <AperturaKit/APMemoryBank.h>
 #import <AperturaKit/APLocalSession.h>
 #import <AperturaKit/APGoogleSession.h>

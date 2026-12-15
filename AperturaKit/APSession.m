@@ -96,6 +96,7 @@ const int APSessionMaxToolRounds = 4;
         _excludesReasoningFromContext = YES;   // reference-template convention (see APSession.h)
         _transcript = [NSMutableArray array];
         _tools = [NSMutableDictionary dictionary];
+        _glyphCallSyntaxes = @[];
     }
     return self;
 }

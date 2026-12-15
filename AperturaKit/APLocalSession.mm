@@ -11,6 +11,7 @@
 //  APSession base. Callbacks are delivered on callbackQueue (base `deliver:`).
 #import "APLocalSession.h"
 #import "APLocalSession+Checkpointing.h"
+#import "APMemoryBankInternal.h"
 #import "APSessionSubclass.h"
 #import "APInternal.h"
 #import "APResponseInternal.h"
@@ -250,9 +251,19 @@ static std::string apSnapshotFingerprint(APModel * model, const std::vector<int>
             }
 
             if (!restored) {
+                // Keep persona priming pure (unaffected by any attached memory bank) so persona
+                // KV snapshots remain byte-identical regardless of attachment order.
+                es::ESMemoryBank * prevBank = self->_cache->memoryBank();
+                self->_cache->setMemoryBank(nullptr);
                 es::ESSoftTokens soft = apSoftTokens(ids, [self->_model internalConfig]->vision.imageTokenId, imageEmbeds);
-                mx::array ll = [self->_model internalLM]->lastLogits(ids, self->_cache.get(), self->_pos, &soft);
-                mx::eval(ll);
+                try {
+                    mx::array ll = [self->_model internalLM]->lastLogits(ids, self->_cache.get(), self->_pos, &soft);
+                    mx::eval(ll);
+                } catch (...) {
+                    self->_cache->setMemoryBank(prevBank);
+                    throw;
+                }
+                self->_cache->setMemoryBank(prevBank);
                 if (cacheURL && self->_pos == 0) {   // best-effort write; priming already succeeded
                     self->_cache->saveSnapshot(std::string(cacheURL.path.UTF8String),
                                                fingerprint, (int) ids.size());
@@ -377,6 +388,7 @@ static std::string apSnapshotFingerprint(APModel * model, const std::vector<int>
     es::ESSampler sampler(sc);
 
     // ---- prefill the turn delta (mirrors ESSession::respond; image soft tokens scattered in) ----
+    if (es::ESMemoryBank * mb = _cache->memoryBank()) mb->resetTelemetry();
     NSDate * t0 = [NSDate date];
     es::ESSoftTokens soft = apSoftTokens(d, [_model internalConfig]->vision.imageTokenId, imageEmbeds);
     mx::array ll = lm->lastLogits(d, _cache.get(), _pos, &soft);
@@ -416,9 +428,14 @@ static std::string apSnapshotFingerprint(APModel * model, const std::vector<int>
     // <tool_call|> to close). Thought text is never scanned.
     NSArray<id<APTool>> * activeTools = [self toolsSortedByName];
     APTurnRecorder * recorder = [[APTurnRecorder alloc] initWithSession:self deltaHandler:deltaHandler];
-    APGlyphCallSyntax * glyphSyntax = self.glyphCallSyntax;
+    NSMutableArray<APGlyphCallSyntax *> * glyphSyntaxes = [NSMutableArray array];
+    if (self.glyphCallSyntax) [glyphSyntaxes addObject:self.glyphCallSyntax];
+    for (APGlyphCallSyntax * s in self.glyphCallSyntaxes) {
+        if (![glyphSyntaxes containsObject:s]) [glyphSyntaxes addObject:s];
+    }
     APGlyphCallScanner * glyphScanner =
-        glyphSyntax ? [[APGlyphCallScanner alloc] initWithSyntax:glyphSyntax] : nil;
+        glyphSyntaxes.count ? [[APGlyphCallScanner alloc] initWithSyntaxes:glyphSyntaxes] : nil;
+    APGlyphCallSyntax * pendingGlyphSyntax = nil;
     NSDictionary<NSString *, id> * pendingGlyphArgs = nil;    // a glyph call waiting to dispatch
     NSMutableArray<APGlyphScanEvent *> * glyphDeferred = [NSMutableArray array];   // what followed it
     int toolRounds = 0;
@@ -437,11 +454,13 @@ static std::string apSnapshotFingerprint(APModel * model, const std::vector<int>
             if (pendingGlyphArgs) { [glyphDeferred addObject:e]; continue; }
             NSString * text = e.text;
             if (e.isCall) {
-                if (toolRounds < APSessionMaxToolRounds) {
-                    pendingGlyphArgs = [glyphSyntax argumentsForGlyph:e.glyph intent:e.intent];
+                APGlyphCallSyntax * s = e.syntax ?: glyphSyntaxes.firstObject;
+                if (toolRounds < APSessionMaxToolRounds && s) {
+                    pendingGlyphSyntax = s;
+                    pendingGlyphArgs = [s argumentsForGlyph:e.glyph intent:e.intent];
                     continue;
                 }
-                text = [NSString stringWithFormat:@"%@ %@ [%@]\n", glyphSyntax.trigger, e.glyph, e.intent];
+                text = [NSString stringWithFormat:@"%@ %@ [%@]\n", s.trigger ?: @"", e.glyph, e.intent];
             }
             if (text.length == 0) continue;
             [recorder emit:[[APResponseDelta alloc] initWithText:text tokenCount:tokens isThought:NO]];
@@ -540,8 +559,10 @@ static std::string apSnapshotFingerprint(APModel * model, const std::vector<int>
         APToolOutcome * outcome = nil;
         if (glyphRound) {
             NSDictionary * args = pendingGlyphArgs;
+            APGlyphCallSyntax * syntax = pendingGlyphSyntax;
             pendingGlyphArgs = nil;
-            id<APTool> tool = glyphSyntax.tool;
+            pendingGlyphSyntax = nil;
+            id<APTool> tool = syntax.tool;
             respName = std::string(tool.name.UTF8String);
             outcome = [self dispatchToolNamed:tool.name arguments:args
                                         among:@[ tool ] recorder:recorder];
@@ -566,20 +587,34 @@ static std::string apSnapshotFingerprint(APModel * model, const std::vector<int>
         if (glyphRound && next == sc.eosTokenId) out.pop_back();
         else splice.push_back(next);
         splice.push_back(T.toolRespOpen);
+        // `body` is already `{result:<|"|>…<|"|>}` or `{error:<|"|>…<|"|>}`; match Gemma-4's
+        // `format_tool_response_block` (`response:NAME{…}`, single braces).
         std::vector<int> respIds = chat->encodeQuoted("response:" + respName +
-                                                      "{" + std::string(body.UTF8String) + "}");
+                                                      std::string(body.UTF8String));
         splice.insert(splice.end(), respIds.begin(), respIds.end());
         splice.push_back(T.toolRespClose);
+        // Match chat_template.jinja:387-388: when thinking is enabled, open a fresh thought
+        // channel directly after `<tool_response|>` so the model continues in-distribution.
+        if (think) {
+            splice.push_back(T.channelOpen);
+            push(splice, enc("thought\n"));
+        }
         ll = lm->lastLogits(splice, _cache.get(), _pos);
         mx::eval(ll);
         @synchronized(self) { _pos += (int) splice.size(); }
-        answerLeadPending = true;                        // trim newline after the response
         thoughtTokens = answerTokens = 0;                // split budget: each tool round starts afresh
         if (glyphScanner) {                              // the answer resumes at a line start
             NSArray<APGlyphScanEvent *> * deferred = [glyphDeferred copy];
             [glyphDeferred removeAllObjects];
             emitScan(deferred, 0);
             flushGlyph();
+        }
+        if (think) {
+            inThought = true;
+            thoughtLabelPending = false;
+            answerLeadPending = false;
+        } else {
+            answerLeadPending = true;                    // trim newline after the response
         }
         next = sampler.sample(ll);
         out.push_back(next);
@@ -590,9 +625,11 @@ static std::string apSnapshotFingerprint(APModel * model, const std::vector<int>
         NSArray<APGlyphScanEvent *> * deferred = [glyphDeferred copy];
         [glyphDeferred removeAllObjects];
         pendingGlyphArgs = nil;                          // cancelled before it could run
+        pendingGlyphSyntax = nil;
         emitScan(deferred, 0);
         flushGlyph();
         pendingGlyphArgs = nil;
+        pendingGlyphSyntax = nil;
     }
     NSTimeInterval decodeS = -[tDecode timeIntervalSinceNow];
 
@@ -628,6 +665,9 @@ static std::string apSnapshotFingerprint(APModel * model, const std::vector<int>
         mx::eval(t);
         @synchronized(self) { _pos += 1; }
     }
+    // Materialize lazy Palimpsest Mirror telemetry here on the engine thread so any
+    // thread can later inspect `[memoryBank telemetrySnapshot]` without touching GPU streams.
+    if (es::ESMemoryBank * mb = _cache->memoryBank()) mb->flushTelemetry();
     _openModelTurn = (reason != APFinishReasonEndOfTurn);
     _turnCount += 1;
 

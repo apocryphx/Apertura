@@ -79,6 +79,7 @@ static const NSUInteger kMaximumWrapperLength = 3;
 }
 
 - (NSString *)promptNote {
+    if (_customPromptNote.length) return _customPromptNote;
     APGlyphModulation * first = _modulations.firstObject;
     NSMutableString * note = [NSMutableString string];
     [note appendFormat:
@@ -112,10 +113,11 @@ static const NSUInteger kMaximumWrapperLength = 3;
     return e;
 }
 
-+ (instancetype)eventWithGlyph:(NSString *)glyph intent:(NSString *)intent {
++ (instancetype)eventWithGlyph:(NSString *)glyph intent:(NSString *)intent syntax:(nullable APGlyphCallSyntax *)syntax {
     APGlyphScanEvent * e = [[self alloc] init];
     e->_glyph = [glyph copy];
     e->_intent = [intent copy];
+    e->_syntax = syntax;
     return e;
 }
 
@@ -132,26 +134,35 @@ typedef NS_ENUM(NSInteger, APGlyphMatch) {
 };
 
 @implementation APGlyphCallScanner {
-    APGlyphCallSyntax * _syntax;
-    NSString * _trigger;            // normalized
-    NSMutableString * _buffer;      // text not yet released
-    BOOL _atLineStart;              // the buffer begins at a line start
-    BOOL _afterCall;                // drop the whitespace that follows a call
-    BOOL _afterCallWrapper;         // …and, directly after its "]", the closing wrapper
+    NSArray<APGlyphCallSyntax *> * _syntaxes;
+    NSArray<NSString *> * _triggers;    // normalized, parallel to _syntaxes
+    NSMutableString * _buffer;          // text not yet released
+    BOOL _atLineStart;                  // the buffer begins at a line start
+    BOOL _afterCall;                    // drop the whitespace that follows a call
+    BOOL _afterCallWrapper;             // …and, directly after its "]", the closing wrapper
 }
 
 - (instancetype)initWithSyntax:(APGlyphCallSyntax *)syntax {
+    return [self initWithSyntaxes:syntax ? @[ syntax ] : @[]];
+}
+
+- (instancetype)initWithSyntaxes:(NSArray<APGlyphCallSyntax *> *)syntaxes {
     if ((self = [super init])) {
-        _syntax = syntax;
-        _trigger = [syntax normalizedTrigger];
+        _syntaxes = [syntaxes copy] ?: @[];
+        NSMutableArray<NSString *> * trigs = [NSMutableArray arrayWithCapacity:_syntaxes.count];
+        for (APGlyphCallSyntax * s in _syntaxes) [trigs addObject:[s normalizedTrigger]];
+        _triggers = trigs;
         _buffer = [NSMutableString string];
         _atLineStart = YES;
     }
     return self;
 }
 
-/// Match the grammar at the head of the buffer (which begins at a line start).
-- (APGlyphMatch)matchLength:(NSUInteger *)outLength glyph:(NSString **)outGlyph
+/// Match one syntax at the head of the buffer (which begins at a line start).
+- (APGlyphMatch)matchSyntax:(APGlyphCallSyntax *)syntax
+                    trigger:(NSString *)trigger
+                     length:(NSUInteger *)outLength
+                      glyph:(NSString **)outGlyph
                      intent:(NSString **)outIntent {
     NSString * b = _buffer;
     const NSUInteger n = b.length;
@@ -168,9 +179,9 @@ typedef NS_ENUM(NSInteger, APGlyphMatch) {
     }
 
     // ---- trigger (variation selectors ignored) ----
-    for (NSUInteger k = 0; k < _trigger.length; k++, i++) {
+    for (NSUInteger k = 0; k < trigger.length; k++, i++) {
         if (i == n) return APGlyphMatchPartial;
-        if ([b characterAtIndex:i] != [_trigger characterAtIndex:k]) return APGlyphMatchFail;
+        if ([b characterAtIndex:i] != [trigger characterAtIndex:k]) return APGlyphMatchFail;
     }
     while (i < n && (apIsVariationSelector([b characterAtIndex:i]) ||
                      apIsInlineSpace([b characterAtIndex:i]))) i++;
@@ -183,7 +194,7 @@ typedef NS_ENUM(NSInteger, APGlyphMatch) {
     NSRange cluster = [b rangeOfComposedCharacterSequenceAtIndex:i];
     if (NSMaxRange(cluster) == n) return APGlyphMatchPartial;   // a selector may still follow
     NSString * glyph = [b substringWithRange:cluster];
-    if (![_syntax modulationForGlyph:glyph]) return APGlyphMatchFail;
+    if (![syntax modulationForGlyph:glyph]) return APGlyphMatchFail;
     i = NSMaxRange(cluster);
 
     // ---- "[" ----
@@ -216,6 +227,22 @@ typedef NS_ENUM(NSInteger, APGlyphMatch) {
         if (i - intentStart >= APGlyphCallMaximumIntentLength) return APGlyphMatchFail;
     }
     return APGlyphMatchPartial;
+}
+
+- (APGlyphMatch)matchLength:(NSUInteger *)outLength glyph:(NSString **)outGlyph
+                     intent:(NSString **)outIntent syntax:(APGlyphCallSyntax **)outSyntax {
+    BOOL anyPartial = NO;
+    for (NSUInteger idx = 0; idx < _syntaxes.count; idx++) {
+        APGlyphCallSyntax * s = _syntaxes[idx];
+        APGlyphMatch m = [self matchSyntax:s trigger:_triggers[idx]
+                                    length:outLength glyph:outGlyph intent:outIntent];
+        if (m == APGlyphMatchComplete) {
+            if (outSyntax) *outSyntax = s;
+            return APGlyphMatchComplete;
+        }
+        if (m == APGlyphMatchPartial) anyPartial = YES;
+    }
+    return anyPartial ? APGlyphMatchPartial : APGlyphMatchFail;
 }
 
 static void apAppendText(NSMutableArray<APGlyphScanEvent *> * events, NSString * text) {
@@ -256,10 +283,11 @@ static void apAppendText(NSMutableArray<APGlyphScanEvent *> * events, NSString *
         if (_atLineStart) {
             NSUInteger length = 0;
             NSString * glyph = nil, * intent = nil;
-            APGlyphMatch match = [self matchLength:&length glyph:&glyph intent:&intent];
+            APGlyphCallSyntax * matchedSyntax = nil;
+            APGlyphMatch match = [self matchLength:&length glyph:&glyph intent:&intent syntax:&matchedSyntax];
             if (match == APGlyphMatchPartial) break;            // withhold
             if (match == APGlyphMatchComplete) {
-                [events addObject:[APGlyphScanEvent eventWithGlyph:glyph intent:intent]];
+                [events addObject:[APGlyphScanEvent eventWithGlyph:glyph intent:intent syntax:matchedSyntax]];
                 [_buffer deleteCharactersInRange:NSMakeRange(0, length)];
                 _atLineStart = NO;
                 _afterCall = YES;

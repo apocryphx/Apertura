@@ -502,4 +502,97 @@
     XCTAssertNoThrow([APLocalSession removeCheckpointAtURL:url]);
 }
 
+- (void)testMemoryBankPublicSurfaceAndRoundTrip {
+    APMemoryBank * bank = [[APMemoryBank alloc] init];
+    XCTAssertEqual(bank.stones.count, 0u);
+    XCTAssertEqual(bank.activeStoneIdentifiers.count, 0u);
+    XCTAssertEqual(bank.activeTokenCount, 0);
+    XCTAssertEqual(bank.ropeMode, APMemoryRoPEModeNoPE);
+    XCTAssertTrue(bank.telemetryEnabled);
+    XCTAssertFalse([bank setPinned:YES forStoneID:@"missing"]);
+    XCTAssertFalse([bank setBeta:-1.0f forStoneID:@"missing"]);
+    XCTAssertFalse([bank summonStoneID:@"missing"]);
+
+    bank.ropeMode = APMemoryRoPEModeVirtualPast;
+    bank.virtualBase = 128;
+    XCTAssertEqual(bank.ropeMode, APMemoryRoPEModeVirtualPast);
+    XCTAssertEqual(bank.virtualBase, 128);
+
+    NSURL * tmp = [NSURL fileURLWithPath:[NSTemporaryDirectory() stringByAppendingPathComponent:
+        [NSString stringWithFormat:@"apkit-membank-%@.safetensors", NSUUID.UUID.UUIDString]]];
+    NSError * err = nil;
+    XCTAssertTrue([bank saveToURL:tmp error:&err], @"save failed: %@", err);
+    APMemoryBank * loaded = [APMemoryBank bankWithContentsOfURL:tmp error:&err];
+    XCTAssertNotNil(loaded, @"load failed: %@", err);
+    XCTAssertEqual(loaded.stones.count, 0u);
+    APMemoryTelemetry * tel = [loaded telemetrySnapshot];
+    XCTAssertEqual(tel.layers.count, 0u);
+    [NSFileManager.defaultManager removeItemAtURL:tmp error:nil];
+}
+
+- (void)testMultiSyntaxGlyphScannerAndPalimpsestKey {
+    APMemoryBank * bank = [[APMemoryBank alloc] init];
+    APGlyphCallSyntax * key = [APMemoryBank keySyntaxWithBankProvider:^APMemoryBank * {
+        return bank;
+    }];
+    XCTAssertEqualObjects(key.trigger, @"🗝️");
+    XCTAssertTrue([key.promptNote containsString:@"Palimpsest Bank"]);
+
+    // Second syntax (The Eye) alongside The Key in one multi-syntax scanner.
+    APGlyphCallSyntax * eye = [APGlyphCallSyntax
+        syntaxWithTrigger:@"👁️" tool:key.tool textArgument:@"question"
+              modulations:@[
+        [APGlyphModulation modulationWithGlyph:@"⟁" meaning:@"look" arguments:@{ @"depth" : @"thorough" } framing:nil]
+    ]];
+    APGlyphCallScanner * scanner = [[APGlyphCallScanner alloc] initWithSyntaxes:@[ eye, key ]];
+
+    NSString * stream =
+        @"Thinking aloud.\n"
+        @"🗝️ 🌀 [David van Eyssen]\n"
+        @"Prose in the middle with decorative 🗝️ and 👁️.\n"
+        @"👁️ ⟁ [optogenetics]\n"
+        @"🗝️ 🏛️ [index]\n"
+        @"Done.";
+    NSMutableArray<APGlyphScanEvent *> * calls = [NSMutableArray array];
+    NSMutableString * prose = [NSMutableString string];
+    // Feed in small chunks to stress incremental boundary handling.
+    for (NSUInteger i = 0; i < stream.length; i += 3) {
+        NSUInteger len = MIN((NSUInteger)3, stream.length - i);
+        for (APGlyphScanEvent * e in [scanner feed:[stream substringWithRange:NSMakeRange(i, len)]]) {
+            if (e.isCall) [calls addObject:e];
+            else if (e.text) [prose appendString:e.text];
+        }
+    }
+    for (APGlyphScanEvent * e in [scanner flush]) {
+        if (e.isCall) [calls addObject:e];
+        else if (e.text) [prose appendString:e.text];
+    }
+
+    XCTAssertEqual(calls.count, 3u);
+    XCTAssertEqual(calls[0].syntax, key);
+    XCTAssertEqualObjects(calls[0].intent, @"David van Eyssen");
+    XCTAssertEqualObjects([key argumentsForGlyph:calls[0].glyph intent:calls[0].intent][@"action"], @"summon");
+    XCTAssertEqual(calls[1].syntax, eye);
+    XCTAssertEqualObjects(calls[1].intent, @"optogenetics");
+    XCTAssertEqual(calls[2].syntax, key);
+    XCTAssertEqualObjects([key argumentsForGlyph:calls[2].glyph intent:calls[2].intent][@"action"], @"index");
+    XCTAssertTrue([prose containsString:@"decorative 🗝️ and 👁️"]);
+    XCTAssertFalse([prose containsString:@"David van Eyssen"]);
+
+    // Invoke the Key tool for index / mirror / summon / release on an empty bank.
+    NSString *(^invokeKey)(NSString *, NSString *) = ^NSString *(NSString * glyph, NSString * intent) {
+        __block NSString * out = nil;
+        NSDictionary * args = [key argumentsForGlyph:glyph intent:intent];
+        [key.tool invokeWithArguments:args completion:^(APContent * res, NSError * err) {
+            XCTAssertNil(err);
+            out = res.text;
+        }];
+        return out;
+    };
+    XCTAssertTrue([invokeKey(@"🏛️", @"index") containsString:@"empty"]);
+    XCTAssertTrue([invokeKey(@"⟁", @"mirror") containsString:@"Verithrae Mirror"]);
+    XCTAssertTrue([invokeKey(@"🌀", @"David") containsString:@"No stone"]);
+    XCTAssertTrue([invokeKey(@"🌊", @"all") containsString:@"Released all summoned"]);
+}
+
 @end

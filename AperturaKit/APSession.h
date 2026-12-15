@@ -72,6 +72,11 @@ NS_ASSUME_NONNULL_BEGIN
 /// other backends ignore it. Default nil.
 @property (nullable, strong) APGlyphCallSyntax *glyphCallSyntax;
 
+/// Additional glyph-line call syntaxes scanned alongside `glyphCallSyntax` (for example,
+/// The Eye 👁️ for external research and The Key 🗝️ for Palimpsest self-summoning).
+/// Local sessions only; other backends ignore the property. Default empty array.
+@property (copy) NSArray<APGlyphCallSyntax *> *glyphCallSyntaxes;
+
 /// Ingest the standing prefix (persona / instructions) once. v1 accepts
 /// system/user/assistant messages (no tool role).
 - (APResponseTask *)primeWithMessages:(NSArray<APMessage *> *)messages

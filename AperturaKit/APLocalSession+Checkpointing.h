@@ -24,6 +24,7 @@ NS_ASSUME_NONNULL_BEGIN
     BOOL _openModelTurn;     // last response did not close its turn (cancel/max-tokens)
     BOOL _warnedNearFull;
     NSArray<NSNumber *> * _Nullable _lastIds;
+    APMemoryBank * _Nullable _memoryBank;
 }
 @end
 
