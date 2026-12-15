@@ -424,7 +424,9 @@ static NSString * apISO(NSDate * date) {
             @"top_p" : @{ @"type" : @"number" },
             @"seed" : @{ @"type" : @"integer" },
             @"max_tokens" : @{ @"type" : @"integer", @"description" : @"Max visible answer tokens (default 8192, matching the Apertura app)." },
-            @"max_reasoning_tokens" : @{ @"type" : @"integer", @"description" : @"Max reasoning (CoT) tokens before closing the thought channel (default 4096 when reasoning is enabled)." } } }
+            @"max_reasoning_tokens" : @{ @"type" : @"integer", @"description" : @"Max reasoning (CoT) tokens before closing the thought channel (default 4096 when reasoning is enabled)." },
+            @"image_paths" : @{ @"type" : @"array", @"items" : @{ @"type" : @"string" }, @"description" : @"Optional local image file paths to attach to the user turn (requires a vision-capable model)." },
+            @"visual_token_budget" : @{ @"type" : @"integer", @"description" : @"Visual soft-token budget per image: 70, 140, 280, 560, or 1120 (default 280)." } } }
         handler:^NSString *(NSDictionary * args, NSError ** error) {
             typeof(self) self = weakSelf;
             NSString * sid = [args[@"session_id"] isKindOfClass:NSString.class] ? args[@"session_id"] : nil;
@@ -438,6 +440,7 @@ static NSString * apISO(NSDate * date) {
             if (args[@"top_k"])      options.topK = [args[@"top_k"] integerValue];
             if (args[@"top_p"])      options.topP = [args[@"top_p"] floatValue];
             if (args[@"seed"])       options.seed = (unsigned long long)[args[@"seed"] longLongValue];
+            if (args[@"visual_token_budget"]) options.visualTokenBudget = [args[@"visual_token_budget"] integerValue];
             options.maximumResponseTokens = args[@"max_tokens"]
                 ? [args[@"max_tokens"] integerValue]
                 : 8192;
@@ -447,8 +450,32 @@ static NSString * apISO(NSDate * date) {
                     : 4096;
             }
 
+            NSMutableArray<APContent *> * parts = [NSMutableArray array];
+            NSArray * imgPaths = [args[@"image_paths"] isKindOfClass:NSArray.class] ? args[@"image_paths"] : nil;
+            for (id pObj in imgPaths) {
+                if (![pObj isKindOfClass:NSString.class] || ![(NSString *)pObj length]) continue;
+                NSString * p = (NSString *)pObj;
+                if (![NSFileManager.defaultManager fileExistsAtPath:p]) {
+                    if (error) *error = apHostError([NSString stringWithFormat:@"image file not found: %@", p]);
+                    return nil;
+                }
+                NSURL * u = [NSURL fileURLWithPath:p];
+                NSDictionary * attrs = [NSFileManager.defaultManager attributesOfItemAtPath:p error:nil];
+                unsigned long long sz = [attrs[NSFileSize] unsignedLongLongValue];
+                NSString * ext = p.pathExtension.lowercaseString;
+                NSString * mime = [ext isEqualToString:@"png"] ? @"image/png" : @"image/jpeg";
+                APImage * img = [APImage imageWithIdentifier:NSUUID.UUID.UUIDString
+                                                   mediaType:mime
+                                                   byteCount:sz
+                                                   pixelSize:CGSizeZero
+                                                originalName:p.lastPathComponent
+                                                     fileURL:u];
+                [parts addObject:[APContent imageContent:img]];
+            }
+            [parts addObject:[APContent textContent:text]];
+
             APResponse * response = [self respondIn:live.session
-                                            message:[APMessage userMessageWithText:text]
+                                            message:[APMessage messageWithRole:APRoleUser content:parts]
                                             options:options error:error];
             if (!response) return nil;
 
