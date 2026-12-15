@@ -1996,6 +1996,8 @@ int main(int argc, const char * argv[]) {
                         std::printf("  note: --export-lattice is defined at Q4 g32 (the QAT int4 lattice); overriding "
                                     "--quant %d / --quant-group %d\n", opts.bits, opts.groupSize);
                     opts.bits = 4; opts.groupSize = 32;
+                    if (opts.embedBits == 0) opts.embedBits = 4;
+                    if (opts.pleBits   == 0) opts.pleBits   = 4;
                 }
                 std::printf("== export .apml bundle ==\n  from : %s\n  to   : %s\n"
                             "  bits=%d embed_bits=%d ple_bits=%d group=%d shard=%.1fGB vision=%s%s%s\n",
