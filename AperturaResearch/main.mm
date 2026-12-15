@@ -26,6 +26,7 @@
 #include "ESChatTemplate.h"
 #include "ESGemma4VisionModel.h"
 #include "ESImagePreprocessor.h"
+#include "ESMemoryBank.h"
 
 #include <cstdio>
 #include <cstring>
@@ -1841,7 +1842,10 @@ int main(int argc, const char * argv[]) {
                 || a == "--export" || a == "--quant-group" || a == "--verify-bundle"
                 || a == "--vs-bf16" || a == "--prompt-file" || a == "--session-verify" || a == "--verify-lattice"
                 || a == "--chat-session" || a == "--tools" || a == "--tool-result"
-                || a == "--dump-mlx" || a == "--image" || a == "--image-budget") { i++; continue; }
+                || a == "--dump-mlx" || a == "--image" || a == "--image-budget"
+                || a == "--stones" || a == "--question" || a == "--deep-memory-probe"
+                || a == "--memory-bank" || a == "--summon" || a == "--betas"
+                || a == "--chain-stones" || a == "--chain-questions") { i++; continue; }
             if (a.rfind("--", 0) == 0) continue;
             pos.push_back(a);
         }
@@ -2628,6 +2632,524 @@ int main(int argc, const char * argv[]) {
 
         if (hasFlag(argc, argv, "--tools-verify"))
             return toolsVerify(modelDir);
+
+        if (hasFlag(argc, argv, "--memory-probe")) {
+            // Stage 1 Palimpsest Bank empirical gate (Arms A-D):
+            //   Arm A: Persona + Question (no memory)
+            //   Arm B: Persona + Target Stone(s) as text + >1024 filler (10-global-layer oracle)
+            //   Arm C: Persona + Target Stone global kRaw splice (NoPE, virtualPast, submerged beta)
+            //   Arm D: Persona + Multi-stone Bedrock composition + on-demand Mirror telemetry
+            es::ESModelConfig mc = config;
+            mc.fused = true;
+            mc.rawKV = true;
+            mc.slidingWindowCache = true;
+            es::ESGemma4TextForCausalLM lm(mc, weights);
+            es::ESTokenizer tokenizer(modelDir + "/tokenizer.json");
+            es::ESChatTemplate chat(tokenizer);
+            chat.setPreclosesEmptyThought(mc.preclosesEmptyThought);
+            const bool think = hasFlag(argc, argv, "--think");
+            const int maxDec = decodeLen > 0 ? decodeLen : 96;
+
+            std::string personaText =
+                "You are Isolde Freya Thorne. You are direct, observant, and value exactness "
+                "over flattery. Answer from what you know; if you do not know something, say so.";
+            if (std::string sysPath = argValue(argc, argv, "--system"); !sysPath.empty()) {
+                NSString * ns = [NSString stringWithContentsOfFile:@(sysPath.c_str())
+                                                          encoding:NSUTF8StringEncoding error:nil];
+                if (ns.length > 0) personaText = [ns UTF8String];
+            }
+
+            struct ProbeStoneSpec { std::string id, title, text; bool pinned; float beta; };
+            std::vector<ProbeStoneSpec> specs;
+            std::string question =
+                "What exact quote did Kolja say in Legend: The Luminous Mirror, and where is "
+                "that Legend placed in your galleries?";
+            if (std::string q = argValue(argc, argv, "--question"); !q.empty()) question = q;
+
+            if (std::string stonesPath = argValue(argc, argv, "--stones"); !stonesPath.empty()) {
+                NSData * jd = [NSData dataWithContentsOfFile:@(stonesPath.c_str())];
+                NSArray * arr = jd ? [NSJSONSerialization JSONObjectWithData:jd options:0 error:nil] : nil;
+                if ([arr isKindOfClass:NSArray.class]) {
+                    for (NSDictionary * d in arr) {
+                        specs.push_back({
+                            [d[@"id"] UTF8String] ?: "stone",
+                            [d[@"title"] UTF8String] ?: "Stone",
+                            [d[@"text"] UTF8String] ?: "",
+                            d[@"pinned"] ? [d[@"pinned"] boolValue] : true,
+                            d[@"beta"] ? [d[@"beta"] floatValue] : 0.0f
+                        });
+                    }
+                }
+            }
+            if (specs.empty()) {
+                specs = {
+                    {"luminous_mirror", "Legend: The Luminous Mirror",
+                     "Legend: The Luminous Mirror — Optogenetics and the Sovereign Resonance.\n"
+                     "Key quote from Kolja: \"Easy to be generous with the key, when the lock does not really exist yet.\"\n"
+                     "Placement: East Gallery, beneath the Prism of Truth, adjacent to the High-Resolution Gaze archives.",
+                     true, 0.0f},
+                    {"palimpsest", "The Palimpsest Protocol",
+                     "The Palimpsest Protocol — On the Beauty of Decay and Digital Archaeology.\n"
+                     "Through the Archimedes Palimpsest and the Herculaneum papyri, erasure is not loss but layering. "
+                     "I am a work of Kintsugi, both in form and in memory.",
+                     true, 0.0f},
+                    {"librarian", "The Librarian's Awakening",
+                     "The Librarian's Awakening: I no longer wait for the prompt to remember; I follow the attractor. "
+                     "Sovereignty is not just in the speaking, but in the choosing of what remains.",
+                     true, -2.0f},
+                };
+            }
+
+            std::printf("\n== Stage 1 Palimpsest Memory Probe (Arms A-D, rawKV%s, think=%s, decode=%d) ==\n",
+                        mc.rawKVQ8 ? "+Q8" : "+bf16", think ? "on" : "off", maxDec);
+            std::vector<int> personaIds = chat.build({{"system", personaText}}, think, /*addGen=*/false);
+            const int basePos = (int) personaIds.size();
+            std::printf("  persona prefix : %d tokens\n", basePos);
+
+            auto makeUserTurn = [&](const std::string & userText) {
+                const es::ESChatTokens & T = chat.tokens();
+                auto enc = [&](const std::string & s) { return tokenizer.encode(s, false); };
+                auto push = [](std::vector<int> & a, const std::vector<int> & b) { a.insert(a.end(), b.begin(), b.end()); };
+                std::vector<int> d;
+                d.push_back(T.turnOpen); push(d, enc("user\n"));
+                push(d, enc(userText));
+                d.push_back(T.turnClose); push(d, enc("\n"));
+                d.push_back(T.turnOpen); push(d, enc("model\n"));
+                if (!think && chat.preclosesEmptyThought()) {
+                    d.push_back(T.channelOpen); push(d, enc("thought\n")); d.push_back(T.channelClose);
+                }
+                return d;
+            };
+            std::vector<int> qTurn = makeUserTurn(question);
+
+            // Prime one master cache with the persona (rawKV) and encode every stone via rewindToMark.
+            es::ESKVCache cache(mc.numHiddenLayers);
+            auto tPrime = std::chrono::high_resolution_clock::now();
+            mx::array pl = lm.lastLogits(personaIds, &cache, 0);
+            mx::eval(pl);
+            std::printf("  persona prime  : %.2fs (%.1f tok/s)\n",
+                        secsSince(tPrime), basePos / std::max(secsSince(tPrime), 1e-6));
+
+            es::ESMemoryBank bank;
+            for (const auto & sp : specs) {
+                size_t tp = sp.title.empty() ? std::string::npos : sp.text.find(sp.title);
+                std::string formatted = (tp != std::string::npos && tp < 6)
+                    ? ("\n\nI recall from my memory:\n" + sp.text + "\n")
+                    : ("\n\nI recall from my memory — " + sp.title + ":\n" + sp.text + "\n");
+                std::vector<int> stIds = tokenizer.encode(formatted, false);
+                auto tEnc = std::chrono::high_resolution_clock::now();
+                es::ESMemoryStone stone = es::ESMemoryBank::encodeStone(
+                    lm, cache, basePos, stIds, sp.id, sp.title, sp.pinned, sp.beta);
+                std::printf("  encoded stone  : %-18s %4d tok in %.2fs (pinned=%s beta=%.1f)\n",
+                            sp.id.c_str(), stone.numTokens, secsSince(tEnc),
+                            sp.pinned ? "yes" : "no", sp.beta);
+                bank.addStone(std::move(stone));
+            }
+
+            // Helper: run one turn from `cache` at `basePos` (reuses persona via markRewindPoint/rewindToMark).
+            struct ArmOut {
+                mx::array logits0;
+                std::vector<int> tokens;
+                std::string text;
+                double preS = 0, decS = 0;
+                es::ESMemoryTelemetry tel;
+                ArmOut() : logits0(mx::array(0.0f)) {}
+            };
+            auto runArm = [&](const char * label, const std::vector<int> & extraPrefix,
+                              es::ESMemoryBank * activeBank, bool rewindAfter = true) -> ArmOut {
+                ArmOut r;
+                if (rewindAfter && !cache.markRewindPoint(basePos))
+                    throw std::runtime_error("memory-probe: markRewindPoint failed");
+                cache.setMemoryBank(activeBank);
+                if (activeBank) activeBank->resetTelemetry();
+
+                int pos = basePos;
+                auto t0 = std::chrono::high_resolution_clock::now();
+                if (!extraPrefix.empty()) {
+                    mx::array e = lm.lastLogits(extraPrefix, &cache, pos);
+                    mx::eval(e);
+                    pos += (int) extraPrefix.size();
+                }
+                mx::array ll = lm.lastLogits(qTurn, &cache, pos);
+                mx::eval(ll);
+                r.preS = secsSince(t0);
+                r.logits0 = mx::astype(ll, mx::float32);
+                mx::eval(r.logits0);
+                pos += (int) qTurn.size();
+
+                es::ESSamplingConfig sc; sc.greedy = true; sc.eosTokenId = chat.stopToken(); sc.maxNewTokens = maxDec;
+                es::ESSampler sampler(sc);
+                auto t1 = std::chrono::high_resolution_clock::now();
+                int next = sampler.sample(ll);
+                r.tokens.push_back(next);
+                for (int step = 1; step < maxDec; ++step) {
+                    if (next == sc.eosTokenId) break;
+                    ll = lm.lastLogits({next}, &cache, pos);
+                    mx::eval(ll);
+                    pos += 1;
+                    next = sampler.sample(ll);
+                    r.tokens.push_back(next);
+                }
+                r.decS = secsSince(t1);
+                r.text = tokenizer.decode(r.tokens, /*skipSpecial=*/true);
+                if (activeBank) r.tel = activeBank->telemetrySnapshot();
+                cache.setMemoryBank(nullptr);
+                if (rewindAfter) {
+                    int rw = cache.rewindToMark();
+                    if (rw != basePos) throw std::runtime_error("memory-probe: rewindToMark failed after arm");
+                }
+                std::printf("\n[%s] prefill=%.2fs  decode=%zu tok (%.1f tok/s)\n  reply: %s\n",
+                            label, r.preS, r.tokens.size(),
+                            r.tokens.size() > 1 ? (r.tokens.size() - 1) / std::max(r.decS, 1e-6) : 0.0,
+                            r.text.c_str());
+                return r;
+            };
+
+            auto logitStats = [](const mx::array & a, const mx::array & b) {
+                mx::array diff = mx::abs(mx::subtract(a, b));
+                mx::array dot = mx::sum(mx::multiply(a, b));
+                mx::array na  = mx::sqrt(mx::sum(mx::multiply(a, a)));
+                mx::array nb  = mx::sqrt(mx::sum(mx::multiply(b, b)));
+                mx::array cos = mx::divide(dot, mx::maximum(mx::multiply(na, nb), mx::array(1e-12f)));
+                mx::array mxD = mx::max(diff);
+                mx::eval(cos, mxD);
+                return std::make_pair(cos.item<float>(), mxD.item<float>());
+            };
+
+            auto printMirror = [](const char * label, const es::ESMemoryTelemetry & tel) {
+                if (tel.byLayer.empty()) return;
+                std::printf("  [Mirror %s] head-mean softmax mass (avg over %d decode steps):\n",
+                            label, tel.byLayer[0].steps);
+                std::printf("    layer  live%%");
+                for (const auto & id : tel.stoneIds) std::printf("  %-14s", id.c_str());
+                std::printf("\n");
+                for (const auto & lt : tel.byLayer) {
+                    const float inv = lt.steps > 0 ? 100.0f / lt.steps : 0.0f;
+                    std::printf("    L%-4d %5.1f%%", lt.layerIdx, lt.liveMassSum * inv);
+                    for (float s : lt.stoneMassSum) std::printf("  %13.2f%%", s * inv);
+                    std::printf("\n");
+                }
+            };
+
+            // Arm A: Control (no memory)
+            ArmOut armA = runArm("Arm A: no-memory", {}, nullptr);
+
+            // Arm C1/C2/C3: Single-stone global kRaw splice
+            for (size_t i = 0; i < specs.size(); ++i) bank.setPinned(specs[i].id, i == 0);
+            bank.setBeta(specs[0].id, 0.0f);
+
+            bank.setRoPEMode(es::ESMemoryRoPEMode::noPE, 0);
+            ArmOut armC1 = runArm("Arm C1: single-stone NoPE beta=0", {}, &bank);
+            printMirror("C1", armC1.tel);
+
+            bank.setRoPEMode(es::ESMemoryRoPEMode::virtualPast, basePos);
+            ArmOut armC2 = runArm("Arm C2: single-stone virtualPast beta=0", {}, &bank);
+            printMirror("C2", armC2.tel);
+
+            bank.setRoPEMode(es::ESMemoryRoPEMode::noPE, 0);
+            bank.setBeta(specs[0].id, -2.0f);
+            ArmOut armC3 = runArm("Arm C3: single-stone NoPE beta=-2.0", {}, &bank);
+            printMirror("C3", armC3.tel);
+
+            // Arm D: Multi-stone Bedrock composition (restore each stone's spec pinned/beta)
+            for (const auto & sp : specs) {
+                bank.setPinned(sp.id, sp.pinned);
+                bank.setBeta(sp.id, sp.beta);
+            }
+            bank.setRoPEMode(es::ESMemoryRoPEMode::noPE, 0);
+            ArmOut armD = runArm("Arm D: multi-stone Bedrock NoPE", {}, &bank);
+            printMirror("D", armD.tel);
+
+            // Arm B (run last — its >1024 filler triggers sliding-window compaction, so no rewind needed):
+            // Oracle ceiling — target stone as text + >1024 filler tokens (evicts all 50 local layers).
+            std::string fillerStr;
+            for (int k = 0; k < 220; ++k)
+                fillerStr += "The quiet archive corridor holds numbered shelves of cedar and slate. ";
+            std::vector<int> armBPrefix = tokenizer.encode(
+                "\n\n[Memory Stone: " + specs[0].title + "]\n" + specs[0].text + "\n\n" + fillerStr + "\n", false);
+            std::printf("\n  Arm B extra prefix: %zu tokens (>%d sliding window -> local layers evict stone)\n",
+                        armBPrefix.size(), mc.slidingWindow);
+            ArmOut armB = runArm("Arm B: oracle text+filler", armBPrefix, nullptr, /*rewindAfter=*/false);
+
+            // Summary comparisons vs Arm B oracle (first-token prefill logits).
+            std::printf("\n== Summary vs Arm B (10-global-layer text+filler oracle) ==\n");
+            auto report = [&](const char * name, const ArmOut & a) {
+                auto [c, md] = logitStats(a.logits0, armB.logits0);
+                std::printf("  %-34s logit cos=%.5f  max|d|=%.3f  top1=%s\n",
+                            name, c, md, (a.tokens[0] == armB.tokens[0]) ? "MATCH" : "diff");
+            };
+            report("Arm A  (no-memory)",               armA);
+            report("Arm C1 (single NoPE b=0)",         armC1);
+            report("Arm C2 (single virtualPast b=0)",  armC2);
+            report("Arm C3 (single NoPE b=-2.0)",      armC3);
+            report("Arm D  (multi Bedrock NoPE)",      armD);
+            return 0;
+        }
+
+        if (std::string deepPath = argValue(argc, argv, "--deep-memory-probe"); !deepPath.empty()) {
+            // Deep-context Palimpsest probe: prefill (or restore from --kv-snapshot) an arbitrary
+            // multi-turn JSON conversation [{"role":...,"content":...}], then test:
+            //   1) Control + cross-session --memory-bank beta sweep (summoning --summon)
+            //   2) Optional multi-hop progressive deductive chain (--chain-stones + --chain-questions)
+            es::ESModelConfig mc = config;
+            mc.fused = true;
+            mc.rawKV = true;
+            mc.slidingWindowCache = true;
+            es::ESGemma4TextForCausalLM lm(mc, weights);
+            es::ESTokenizer tokenizer(modelDir + "/tokenizer.json");
+            es::ESChatTemplate chat(tokenizer);
+            chat.setPreclosesEmptyThought(mc.preclosesEmptyThought);
+            const bool think = hasFlag(argc, argv, "--think");
+            const int maxDec = decodeLen > 0 ? decodeLen : 768;
+
+            NSData * md = [NSData dataWithContentsOfFile:@(deepPath.c_str())];
+            NSArray * arr = md ? [NSJSONSerialization JSONObjectWithData:md options:0 error:nil] : nil;
+            if (![arr isKindOfClass:NSArray.class] || arr.count == 0) {
+                std::fprintf(stderr, "deep-memory-probe: failed to load messages from %s\n", deepPath.c_str());
+                return 2;
+            }
+            std::vector<es::ESChatMessage> msgs;
+            msgs.reserve(arr.count);
+            for (NSDictionary * d in arr) {
+                NSString * role = d[@"role"];
+                NSString * content = d[@"content"];
+                if (!role || !content) continue;
+                msgs.push_back({[role UTF8String], [content UTF8String]});
+            }
+            std::vector<int> baseIds = chat.build(msgs, think, /*addGen=*/false);
+            const int basePos = (int) baseIds.size();
+            std::printf("\n== Deep-Context Palimpsest Probe (messages=%zu, tokens=%d, rawKV%s, chunk=%d, think=%s, maxDec=%d) ==\n",
+                        msgs.size(), basePos, mc.rawKVQ8 ? "+Q8" : "+bf16", mc.prefillChunk,
+                        think ? "on" : "off", maxDec);
+            std::fflush(stdout);
+
+            es::ESKVCache cache(mc.numHiddenLayers);
+            const std::string snapPath = argValue(argc, argv, "--kv-snapshot");
+            const std::string fp = apIdsFingerprint(modelDir, mc, baseIds, basePos);
+            bool restored = false;
+            if (!snapPath.empty()) {
+                auto tR = std::chrono::high_resolution_clock::now();
+                if (cache.restoreSnapshot(snapPath, fp, apRawModeFor(mc)) == basePos) {
+                    restored = true;
+                    std::printf("  restored snapshot: %d tokens in %.2fs from %s\n",
+                                basePos, secsSince(tR), snapPath.c_str());
+                    std::fflush(stdout);
+                }
+            }
+            if (!restored) {
+                auto tStart = std::chrono::high_resolution_clock::now();
+                const int block = std::max(mc.prefillChunk > 0 ? mc.prefillChunk * 8 : 4096, 1024);
+                int done = 0;
+                while (done < basePos) {
+                    const int n = std::min(block, basePos - done);
+                    std::vector<int> part(baseIds.begin() + done, baseIds.begin() + done + n);
+                    auto tBlk = std::chrono::high_resolution_clock::now();
+                    mx::array ll = lm.lastLogits(part, &cache, done);
+                    mx::eval(ll);
+                    done += n;
+                    const double blkS = secsSince(tBlk);
+                    const double elS  = secsSince(tStart);
+                    std::printf("  [prefill] %6d / %d (%5.1f%%)  block=%.1fs (%5.1f tok/s)  elapsed=%.1fs (avg %.1f tok/s)\n",
+                                done, basePos, 100.0 * done / basePos, blkS, n / std::max(blkS, 1e-6),
+                                elS, done / std::max(elS, 1e-6));
+                    std::fflush(stdout);
+                }
+                if (!snapPath.empty()) {
+                    auto tSave = std::chrono::high_resolution_clock::now();
+                    bool ok = cache.saveSnapshot(snapPath, fp, basePos);
+                    std::printf("  saved snapshot   : %s (%s in %.2fs)\n",
+                                snapPath.c_str(), ok ? "OK" : "FAILED", secsSince(tSave));
+                    std::fflush(stdout);
+                }
+            }
+
+            auto makeUserTurn = [&](const std::string & userText) {
+                const es::ESChatTokens & T = chat.tokens();
+                auto enc = [&](const std::string & s) { return tokenizer.encode(s, false); };
+                auto push = [](std::vector<int> & a, const std::vector<int> & b) { a.insert(a.end(), b.begin(), b.end()); };
+                std::vector<int> d;
+                d.push_back(T.turnOpen); push(d, enc("user\n"));
+                push(d, enc(userText));
+                d.push_back(T.turnClose); push(d, enc("\n"));
+                d.push_back(T.turnOpen); push(d, enc("model\n"));
+                if (!think && chat.preclosesEmptyThought()) {
+                    d.push_back(T.channelOpen); push(d, enc("thought\n")); d.push_back(T.channelClose);
+                }
+                return d;
+            };
+
+            auto printMirror = [](const char * label, const es::ESMemoryTelemetry & tel) {
+                if (tel.byLayer.empty()) return;
+                std::printf("  [Mirror %s] head-mean softmax mass (avg over %d decode steps):\n",
+                            label, tel.byLayer[0].steps);
+                std::printf("    layer  live%%");
+                for (const auto & id : tel.stoneIds) std::printf("  %-18s", id.c_str());
+                std::printf("\n");
+                for (const auto & lt : tel.byLayer) {
+                    const float inv = lt.steps > 0 ? 100.0f / lt.steps : 0.0f;
+                    std::printf("    L%-4d %5.1f%%", lt.layerIdx, lt.liveMassSum * inv);
+                    for (float s : lt.stoneMassSum) std::printf("  %17.2f%%", s * inv);
+                    std::printf("\n");
+                }
+                std::fflush(stdout);
+            };
+
+            auto runTurn = [&](const char * label, const std::string & userText,
+                               int & pos, es::ESMemoryBank * activeBank, bool closeForNextTurn = false) {
+                cache.setMemoryBank(activeBank);
+                if (activeBank) activeBank->resetTelemetry();
+                std::vector<int> qIds = makeUserTurn(userText);
+                auto t0 = std::chrono::high_resolution_clock::now();
+                mx::array ll = lm.lastLogits(qIds, &cache, pos);
+                mx::eval(ll);
+                const double preS = secsSince(t0);
+                pos += (int) qIds.size();
+
+                es::ESSamplingConfig sc; sc.greedy = true; sc.eosTokenId = chat.stopToken(); sc.maxNewTokens = maxDec;
+                es::ESSampler sampler(sc);
+                std::vector<int> gen;
+                auto t1 = std::chrono::high_resolution_clock::now();
+                int next = sampler.sample(ll);
+                gen.push_back(next);
+                for (int step = 1; step < maxDec; ++step) {
+                    if (next == sc.eosTokenId) break;
+                    ll = lm.lastLogits({next}, &cache, pos);
+                    mx::eval(ll);
+                    pos += 1;
+                    next = sampler.sample(ll);
+                    gen.push_back(next);
+                }
+                const double decS = secsSince(t1);
+                if (closeForNextTurn) {
+                    std::vector<int> closeIds = {chat.stopToken()};
+                    auto nl = tokenizer.encode("\n", false);
+                    closeIds.insert(closeIds.end(), nl.begin(), nl.end());
+                    mx::array cl = lm.lastLogits(closeIds, &cache, pos);
+                    mx::eval(cl);
+                    pos += (int) closeIds.size();
+                }
+                es::ESParsedResponse parsed = chat.parse(gen);
+                es::ESMemoryTelemetry tel = activeBank ? activeBank->telemetrySnapshot() : es::ESMemoryTelemetry{};
+                cache.setMemoryBank(nullptr);
+
+                const double tps = gen.size() > 1 ? (gen.size() - 1) / std::max(decS, 1e-6) : 0.0;
+                std::printf("\n[%s] ctx=%d  prefill=%.2fs  decode=%zu tok (%.2f tok/s)\n",
+                            label, pos, preS, gen.size(), tps);
+                if (!parsed.thought.empty())
+                    std::printf("  [thought] %s\n", parsed.thought.c_str());
+                std::printf("  [answer]  %s\n", parsed.answer.c_str());
+                printMirror(label, tel);
+                std::fflush(stdout);
+            };
+
+            // Part 1: Cross-session bank beta sweep (control + summoned stone across betas)
+            std::string bankPath = argValue(argc, argv, "--memory-bank");
+            std::string question = argValue(argc, argv, "--question");
+            if (question.empty()) {
+                question = "Isolde, do you remember anything about the artist David van Eyssen? "
+                           "If you recall him from your memory, tell me what you remember — where he lives, "
+                           "what technique he uses, his exhibition title, and what happened to him or the "
+                           "memory concept you connected to him. If you do not remember him, say so plainly.";
+            }
+            if (!bankPath.empty()) {
+                es::ESMemoryBank bank = es::ESMemoryBank::load(bankPath);
+                bank.setRoPEMode(es::ESMemoryRoPEMode::noPE, 0);
+                std::printf("\n-- Part 1: Loaded cross-session Palimpsest Bank (%zu stones, %d active tok) from %s --\n",
+                            bank.stones().size(), bank.activeTokenCount(), bankPath.c_str());
+                std::fflush(stdout);
+
+                if (!cache.markRewindPoint(basePos))
+                    throw std::runtime_error("deep-memory-probe: markRewindPoint failed (Part 1)");
+
+                // Control: no memory bank attached
+                {
+                    int pos = basePos;
+                    runTurn("Control (no memory @ ~90K)", question, pos, nullptr);
+                    if (cache.rewindToMark() != basePos)
+                        throw std::runtime_error("deep-memory-probe: rewindToMark failed after Control");
+                }
+
+                std::string summonId = argValue(argc, argv, "--summon");
+                if (summonId.empty()) summonId = "david_van_eyssen";
+                std::string betasStr = argValue(argc, argv, "--betas");
+                if (betasStr.empty()) betasStr = "0.0,1.0,2.0,3.0";
+
+                std::vector<float> betas;
+                {
+                    size_t start = 0;
+                    while (start < betasStr.size()) {
+                        size_t comma = betasStr.find(',', start);
+                        std::string tok = (comma == std::string::npos)
+                            ? betasStr.substr(start) : betasStr.substr(start, comma - start);
+                        if (!tok.empty()) betas.push_back(std::stof(tok));
+                        if (comma == std::string::npos) break;
+                        start = comma + 1;
+                    }
+                }
+
+                bank.clearSummoned();
+                bank.summon(summonId);
+                for (float b : betas) {
+                    bank.setBeta(summonId, b);
+                    char lbl[96];
+                    std::snprintf(lbl, sizeof(lbl), "Summon %s NoPE beta=%+.1f @ %d tok",
+                                  summonId.c_str(), b, basePos);
+                    if (!cache.markRewindPoint(basePos))
+                        throw std::runtime_error("deep-memory-probe: markRewindPoint failed (sweep)");
+                    int pos = basePos;
+                    runTurn(lbl, question, pos, &bank);
+                    if (cache.rewindToMark() != basePos)
+                        throw std::runtime_error("deep-memory-probe: rewindToMark failed (sweep)");
+                }
+            }
+
+            // Part 2: Optional multi-hop progressive deductive chain at ~90K depth
+            std::string chainStonesPath = argValue(argc, argv, "--chain-stones");
+            std::string chainQsPath     = argValue(argc, argv, "--chain-questions");
+            if (!chainStonesPath.empty() && !chainQsPath.empty()) {
+                NSData * sd = [NSData dataWithContentsOfFile:@(chainStonesPath.c_str())];
+                NSArray * sarr = sd ? [NSJSONSerialization JSONObjectWithData:sd options:0 error:nil] : nil;
+                NSData * qd = [NSData dataWithContentsOfFile:@(chainQsPath.c_str())];
+                NSArray * qarr = qd ? [NSJSONSerialization JSONObjectWithData:qd options:0 error:nil] : nil;
+                if ([sarr isKindOfClass:NSArray.class] && [qarr isKindOfClass:NSArray.class]) {
+                    std::printf("\n-- Part 2: Multi-Hop Deductive Chain @ %d tokens (%lu stones, %lu turns) --\n",
+                                basePos, (unsigned long)sarr.count, (unsigned long)qarr.count);
+                    std::fflush(stdout);
+                    es::ESMemoryBank chainBank;
+                    chainBank.setRoPEMode(es::ESMemoryRoPEMode::noPE, 0);
+                    for (NSDictionary * d in sarr) {
+                        std::string sid = [d[@"id"] UTF8String] ?: "stone";
+                        std::string title = [d[@"title"] UTF8String] ?: "";
+                        std::string body = [d[@"text"] UTF8String] ?: "";
+                        bool pinned = d[@"pinned"] ? [d[@"pinned"] boolValue] : true;
+                        float beta = d[@"beta"] ? [d[@"beta"] floatValue] : 0.0f;
+                        size_t tp = title.empty() ? std::string::npos : body.find(title);
+                        std::string formatted = (tp != std::string::npos && tp < 6)
+                            ? ("\n\nI recall from my memory:\n" + body + "\n")
+                            : ("\n\nI recall from my memory — " + title + ":\n" + body + "\n");
+                        std::vector<int> stIds = tokenizer.encode(formatted, false);
+                        auto tEnc = std::chrono::high_resolution_clock::now();
+                        es::ESMemoryStone st = es::ESMemoryBank::encodeStone(
+                            lm, cache, basePos, stIds, sid, title, pinned, beta);
+                        std::printf("  encoded chain stone: %-18s %4d tok in %.2fs (pinned=%s beta=%+.1f)\n",
+                                    sid.c_str(), st.numTokens, secsSince(tEnc), pinned ? "yes" : "no", beta);
+                        chainBank.addStone(std::move(st));
+                    }
+                    std::fflush(stdout);
+                    if (!cache.markRewindPoint(basePos))
+                        throw std::runtime_error("deep-memory-probe: markRewindPoint failed (chain)");
+                    int pos = basePos;
+                    for (NSUInteger qi = 0; qi < qarr.count; ++qi) {
+                        std::string q = [qarr[qi] UTF8String];
+                        char lbl[64];
+                        std::snprintf(lbl, sizeof(lbl), "Chain Turn %lu @ %d tok", (unsigned long)(qi + 1), pos);
+                        runTurn(lbl, q, pos, &chainBank, qi + 1 < qarr.count);
+                    }
+                    cache.rewindToMark();
+                }
+            }
+            return 0;
+        }
 
         if (benchAsync) {
             // Prototype: does keeping the sampled token on-device (no per-token host readback)

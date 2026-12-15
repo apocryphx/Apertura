@@ -147,6 +147,7 @@ static NSString * apHumanBytes(unsigned long long bytes) {
 @property (nonatomic) APModel * model;
 @property (nonatomic) APSession * session;
 @property (nonatomic) APResponseTask * currentTask;
+@property (nonatomic) BOOL loadingModel;   // a local model load is in flight
 @property (nonatomic) BOOL checkpointResumeAttempted;   // device-checkpoint restore: launch only
 @property (nonatomic) NSMutableArray<APStagedAttachment *> * stagedAttachments;
 
@@ -177,6 +178,11 @@ static NSString * apHumanBytes(unsigned long long bytes) {
 
 - (void)note:(NSString *)text          { [self.delegate coordinator:self appendNote:text]; }
 - (void)streamed:(NSString *)text      { [self.delegate coordinator:self appendStreamedText:text]; }
+/// The active GPT's name for every label that speaks of it (status, headers, title).
+- (NSString *)personaName {
+    NSString * name = self.activePersona.isDeleted ? nil : self.activePersona.name;
+    return name.length ? name : @"Isolde";
+}
 - (void)speakerHeader:(NSString *)name { [self.delegate coordinator:self appendSpeakerHeader:name]; }
 - (void)finishedTurnWithStats:(APResponseStats *)stats modelIdentifier:(NSString *)modelIdentifier {
     if ([self.delegate respondsToSelector:@selector(coordinator:didFinishTurnWithStats:modelIdentifier:)])
@@ -215,10 +221,13 @@ static NSString * apHumanBytes(unsigned long long bytes) {
 /// — toggling restores, never re-primes). Legacy file-persona sessions keep the old
 /// fixed names, so pre-GPT snapshots still restore.
 - (NSURL *)personaSnapshotURLForReasoning:(BOOL)reasoning {
+    BOOL isRaw = [self.session isKindOfClass:APLocalSession.class]
+        && ((APLocalSession *)self.session).supportsMemoryBank;
     if (self.activePersona.identifier) {
-        NSString * name = [NSString stringWithFormat:@"persona-%@-%@.safetensors",
+        NSString * name = [NSString stringWithFormat:@"persona-%@-%@%@.safetensors",
                            self.activePersona.identifier.UUIDString,
-                           reasoning ? @"think" : @"plain"];
+                           reasoning ? @"think" : @"plain",
+                           isRaw ? @"-raw" : @""];
         return [[APModelRegistry checkpointsDirectory] URLByAppendingPathComponent:name];
     }
     NSURL * base = [NSFileManager.defaultManager URLsForDirectory:NSApplicationSupportDirectory
@@ -226,8 +235,8 @@ static NSString * apHumanBytes(unsigned long long bytes) {
     NSURL * dir = [base URLByAppendingPathComponent:@"Apertura" isDirectory:YES];
     [NSFileManager.defaultManager createDirectoryAtURL:dir withIntermediateDirectories:YES
                                             attributes:nil error:nil];
-    return [dir URLByAppendingPathComponent:reasoning ? @"isolde-kv-think.safetensors"
-                                                      : @"isolde-kv.safetensors"];
+    return [dir URLByAppendingPathComponent:reasoning ? (isRaw ? @"isolde-kv-think-raw.safetensors" : @"isolde-kv-think.safetensors")
+                                                      : (isRaw ? @"isolde-kv-raw.safetensors" : @"isolde-kv.safetensors")];
 }
 
 #pragma mark - Personas (custom GPTs)
@@ -445,8 +454,8 @@ static NSString * apChipNote(NSString * name, NSString * detail) {
 /// living on this Mac and every word (persona included) travelling to Google.
 - (void)updateBackendBadge {
     NSString * title = [self googleBackendSelected]
-        ? [NSString stringWithFormat:@"Isolde ☁ Google (%@) — remote", [self googleModelName]]
-        : @"Isolde — on this Mac";
+        ? [NSString stringWithFormat:@"%@ ☁ Google (%@) — remote", [self personaName], [self googleModelName]]
+        : [NSString stringWithFormat:@"%@ — on this Mac", [self personaName]];
     [self.delegate coordinator:self didChangeWindowTitle:title];
 }
 
@@ -500,6 +509,9 @@ static NSString * apChipNote(NSString * name, NSString * detail) {
         [self startSessionWithReasoning:reasoning];
         return;
     }
+    // One load at a time: a second request while it runs (New Chat during launch) is
+    // served by the completion below, which starts with whatever persona is active then.
+    if (self.loadingModel) return;
     NSURL * url = [APModelRegistry resolvedModelURL];
     if (!url) {
         [self setBusy:NO status:@"No model registered — add one in Settings (Cmd-,) ▸ Models."];
@@ -513,8 +525,10 @@ static NSString * apChipNote(NSString * name, NSString * detail) {
         return;
     }
     [self setBusy:YES status:@"Loading model… (tens of seconds)"];
+    self.loadingModel = YES;
     [APModel loadModelAtURL:url configuration:config
                  completion:^(APModel * model, NSError * error) {
+        self.loadingModel = NO;
         if (!model) {
             [self setBusy:NO status:[NSString stringWithFormat:@"Load failed: %@",
                                      error.localizedDescription]];
@@ -570,9 +584,12 @@ static NSString * apChipNote(NSString * name, NSString * detail) {
     BOOL google = [self googleBackendSelected];
     [self prepareSessionWithReasoning:reasoning];
 
-    [self setBusy:YES status:google ? @"Reaching Isolde through Google ☁…"
-                        : reasoning ? @"Priming Isolde (reasoning) — fast if snapshotted…"
-                                    : @"Priming Isolde — fast if the persona snapshot is cached…"];
+    NSString * name = [self personaName];
+    [self updateBackendBadge];
+    [self setBusy:YES status:[NSString stringWithFormat:
+        google ? @"Reaching %@ through Google ☁…"
+        : reasoning ? @"Priming %@ (reasoning) — fast if snapshotted…"
+                    : @"Priming %@ — fast if the persona snapshot is cached…", name]];
     NSDate * t0 = [NSDate date];
     [self.session primeWithMessages:@[ [APMessage systemMessageWithText:[self systemTextForPersona:persona]] ]
                            cacheURL:[self personaSnapshotURLForReasoning:reasoning]
@@ -587,15 +604,23 @@ static NSString * apChipNote(NSString * name, NSString * detail) {
         NSString * status;
         if (google) {
             status = [NSString stringWithFormat:
-                @"Isolde is listening via GOOGLE ☁ (%@)%@ — persona rides every request to Google.",
-                [self googleModelName], reasoning ? @", thinking out loud" : @""];
+                @"%@ is listening via GOOGLE ☁ (%@)%@ — persona rides every request to Google.",
+                name, [self googleModelName], reasoning ? @", thinking out loud" : @""];
         } else {
             NSString * how = self.session.lastPrimeRestoredFromSnapshot
                 ? [NSString stringWithFormat:@"persona restored from snapshot in %.1fs", secs]
                 : [NSString stringWithFormat:@"persona primed in %.0fs and snapshotted for next launch", secs];
-            status = [NSString stringWithFormat:@"Isolde is listening%@ — %ld tokens (%@).",
-                reasoning ? @", thinking out loud" : @"",
-                (long) self.session.contextTokenCount, how];
+            NSString * memNote = @"";
+            if ([self.session isKindOfClass:APLocalSession.class]) {
+                APMemoryBank * bank = ((APLocalSession *)self.session).memoryBank;
+                if (bank.stones.count > 0) {
+                    memNote = [NSString stringWithFormat:@" · Palimpsest: %lu stones (%ld active tok)",
+                               (unsigned long)bank.stones.count, (long)bank.activeTokenCount];
+                }
+            }
+            status = [NSString stringWithFormat:@"%@ is listening%@ — %ld tokens (%@)%@.",
+                name, reasoning ? @", thinking out loud" : @"",
+                (long) self.session.contextTokenCount, how, memNote];
         }
         [self setBusy:NO status:status];
         [self setCompose:YES sessionControls:YES stop:NO];
@@ -629,7 +654,7 @@ static NSString * apChipNote(NSString * name, NSString * detail) {
     if ((text.length == 0 && self.stagedAttachments.count == 0) || self.currentTask) return;
 
     [self setCompose:NO sessionControls:NO stop:YES];
-    [self setBusy:YES status:@"Isolde is thinking…"];
+    [self setBusy:YES status:[NSString stringWithFormat:@"%@ is thinking…", [self personaName]]];
 
     // Pictures, then documents, then the question: the model sees the material before
     // what is asked of it. Each file is its OWN content part, so the archive keeps them
@@ -647,7 +672,7 @@ static NSString * apChipNote(NSString * name, NSString * detail) {
     APMessage * message = [APMessage messageWithRole:APRoleUser content:parts];
     [self speakerHeader:@"You"];
     [self showUserMessage:message];
-    [self speakerHeader:@"Isolde"];
+    [self speakerHeader:[self personaName]];
 
     // Generation parameters from the app defaults (Settings ▸ Generation).
     NSUserDefaults * d = NSUserDefaults.standardUserDefaults;
@@ -825,6 +850,10 @@ static NSString * apChipNote(NSString * name, NSString * detail) {
 - (void)startNewChatWithPersona:(CDPersona *)persona {
     if (self.currentTask) return;
     [self saveCheckpointForCurrentConversation:nil];   // engine-thread ordering suffices
+    // An explicit new chat outranks the launch-time resume: if the model is still
+    // loading, its completion must start fresh here instead of reopening the last
+    // conversation (which would also swap the active persona back to that row's).
+    self.checkpointResumeAttempted = YES;
     if (persona) self.activePersona = persona;
     [self.delegate coordinatorClearTranscript:self];
     [self startForCurrentBackend];
@@ -842,6 +871,7 @@ static NSString * apChipNote(NSString * name, NSString * detail) {
     // queues behind it on the engine thread.
     if (row != self.chatSession) [self saveCheckpointForCurrentConversation:nil];
     if (row.persona) self.activePersona = row.persona;
+    [self updateBackendBadge];
 
     // The reasoning flag shaped the row's primed system turn — adopt it with the row.
     BOOL reasoning = row.reasoningEnabled;
@@ -869,7 +899,7 @@ static NSString * apChipNote(NSString * name, NSString * detail) {
         }
         if (turn.role == APRoleAssistant) {
             // The recorded parts, replayed as the deltas that produced them: one renderer.
-            [self speakerHeader:@"Isolde"];
+            [self speakerHeader:[self personaName]];
             for (APContent * part in turn.content) {
                 switch (part.kind) {
                     case APContentKindText:
@@ -903,10 +933,18 @@ static NSString * apChipNote(NSString * name, NSString * detail) {
             [self setCompose:NO sessionControls:YES stop:NO];
             return;
         }
+        NSString * memNote = @"";
+        if ([self.session isKindOfClass:APLocalSession.class]) {
+            APMemoryBank * bank = ((APLocalSession *)self.session).memoryBank;
+            if (bank.stones.count > 0) {
+                memNote = [NSString stringWithFormat:@" · Palimpsest: %lu stones (%ld active tok)",
+                           (unsigned long)bank.stones.count, (long)bank.activeTokenCount];
+            }
+        }
         [self setBusy:NO status:[NSString stringWithFormat:
-            @"Conversation resumed — %ld tokens in context (%.1fs%@).",
+            @"Conversation resumed — %ld tokens in context (%.1fs%@)%@.",
             (long) self.session.contextTokenCount, -[t0 timeIntervalSinceNow],
-            fromCheckpoint ? @", from checkpoint" : @""]];
+            fromCheckpoint ? @", from checkpoint" : @"", memNote]];
         [self setCompose:YES sessionControls:YES stop:NO];
         [self.delegate coordinatorRequestInputFocus:self];
     };
@@ -1040,6 +1078,31 @@ static NSString * apChipNote(NSString * name, NSString * detail) {
               target:self action:@selector(handleRevisePersona:completion:)]];
 
     [self registerEyeSyntax];
+    [self registerPalimpsestMemory];
+}
+
+/// Palimpsest Memory Bank + The Key (`🗝️`): when the local model runs in Raw or RawQ8
+/// global KV cache mode, auto-load the persona's persisted Palimpsest Bank (shared with
+/// `apertura-mcp` at `Checkpoints/palimpsest-<personaUUID>.safetensors`) and attach The Key
+/// glyph-call syntax alongside The Eye so the persona can self-summon dormant stones mid-turn.
+- (void)registerPalimpsestMemory {
+    if (![self.session isKindOfClass:APLocalSession.class]) return;
+    APLocalSession * local = (APLocalSession *)self.session;
+    if (!local.supportsMemoryBank) return;
+
+    NSUUID * personaID = self.chatSession.persona.identifier ?: self.activePersona.identifier;
+    if (personaID) {
+        NSURL * bankURL = [[APModelRegistry checkpointsDirectory]
+                              URLByAppendingPathComponent:
+                                  [NSString stringWithFormat:@"palimpsest-%@.safetensors",
+                                   personaID.UUIDString]];
+        if ([NSFileManager.defaultManager fileExistsAtPath:bankURL.path]) {
+            APMemoryBank * bank = [APMemoryBank bankWithContentsOfURL:bankURL error:nil];
+            if (bank) local.memoryBank = bank;
+        }
+    }
+    APGlyphCallSyntax * key = [local palimpsestKeySyntax];
+    if (key) local.glyphCallSyntaxes = @[ key ];
 }
 
 /// The Eye: `👁️ ⟁ [intent]` on a line of its own calls anthropic_research with the intent
@@ -1081,12 +1144,23 @@ static NSString * apChipNote(NSString * name, NSString * detail) {
     ]];
 }
 
-/// The system turn for a persona: the persona text, plus the Eye note when the session
-/// has the syntax. The archived persona text stays the persona alone.
+/// The system turn for a persona: the persona text, plus the Eye note (when active) and
+/// The Key note (when a Palimpsest Bank with stones is attached). The archived persona text
+/// stays the persona alone.
 - (NSString *)systemTextForPersona:(NSString *)persona {
+    NSMutableArray<NSString *> * notes = [NSMutableArray array];
     APGlyphCallSyntax * eye = self.session.glyphCallSyntax;
-    if (!eye) return persona;
-    return [NSString stringWithFormat:@"%@\n\n%@\n", persona, eye.promptNote];
+    if (eye.promptNote.length) [notes addObject:eye.promptNote];
+    BOOL hasPalimpsestStones = [self.session isKindOfClass:APLocalSession.class]
+        && ((APLocalSession *)self.session).memoryBank.stones.count > 0;
+    if (hasPalimpsestStones) {
+        for (APGlyphCallSyntax * s in self.session.glyphCallSyntaxes) {
+            if (s.promptNote.length) [notes addObject:s.promptNote];
+        }
+    }
+    if (notes.count == 0) return persona;
+    return [NSString stringWithFormat:@"%@\n\n%@\n",
+            persona, [notes componentsJoinedByString:@"\n\n"]];
 }
 
 static NSError * apToolError(NSString * text) {
@@ -1189,8 +1263,8 @@ static NSError * apToolError(NSString * text) {
         dispatch_async(dispatch_get_main_queue(), ^{
             if (self.currentTask)
                 [self setBusy:YES status:thorough
-                    ? @"👁️ Isolde is looking outward — Claude is researching (thorough: this can take a few minutes)…"
-                    : @"👁️ Isolde is looking outward — Claude is researching…"];
+                    ? [NSString stringWithFormat:@"👁️ %@ is looking outward — Claude is researching (thorough: this can take a few minutes)…", [self personaName]]
+                    : [NSString stringWithFormat:@"👁️ %@ is looking outward — Claude is researching…", [self personaName]]];
         });
     }
     return YES;
@@ -1199,7 +1273,7 @@ static NSError * apToolError(NSString * text) {
 - (void)session:(APSession *)session didInvokeTool:(NSString *)toolName
       arguments:(NSDictionary<NSString *, id> *)arguments result:(NSString *)result {
     if ([toolName isEqualToString:APAnthropicResearchToolName] && self.currentTask)
-        [self setBusy:YES status:@"Isolde is thinking…"];
+        [self setBusy:YES status:[NSString stringWithFormat:@"%@ is thinking…", [self personaName]]];
 }
 
 @end

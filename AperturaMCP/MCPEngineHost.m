@@ -35,6 +35,7 @@ static NSString * apISO(NSDate * date) {
 @property (nonatomic) APLocalSession * session;
 @property (nonatomic) CDChatSession * row;          // background-context object
 @property (nonatomic, copy) NSString * personaName;
+@property (nonatomic, nullable) NSURL * memoryBankURL;
 @end
 @implementation MCPLiveSession
 @end
@@ -358,9 +359,12 @@ static NSString * apISO(NSDate * date) {
                     ? [args[@"excludes_reasoning_from_context"] boolValue] : YES;
 
             // The SAME persona snapshot convention the app uses — a persona the app
-            // already primed starts here in under a second (and vice versa).
-            NSString * snapName = [NSString stringWithFormat:@"persona-%@-%@.safetensors",
-                                   personaID.UUIDString, reasoning ? @"think" : @"plain"];
+            // already primed starts here in under a second (and vice versa). Raw-KV
+            // sessions use a `-raw` suffix so they never clobber composite snapshots.
+            NSString * snapName = [NSString stringWithFormat:@"persona-%@-%@%@.safetensors",
+                                   personaID.UUIDString,
+                                   reasoning ? @"think" : @"plain",
+                                   session.supportsMemoryBank ? @"-raw" : @""];
             NSURL * cacheURL = [[APModelRegistry checkpointsDirectory]
                                    URLByAppendingPathComponent:snapName];
             NSDate * t0 = [NSDate date];
@@ -371,6 +375,19 @@ static NSString * apISO(NSDate * date) {
             MCPLiveSession * live = [[MCPLiveSession alloc] init];
             live.session = session;
             live.personaName = personaName;
+            NSURL * bankURL = [[APModelRegistry checkpointsDirectory]
+                                  URLByAppendingPathComponent:
+                                      [NSString stringWithFormat:@"palimpsest-%@.safetensors",
+                                       personaID.UUIDString]];
+            live.memoryBankURL = bankURL;
+            if (session.supportsMemoryBank) {
+                APMemoryBank * bank = [NSFileManager.defaultManager fileExistsAtPath:bankURL.path]
+                    ? ([APMemoryBank bankWithContentsOfURL:bankURL error:nil] ?: [[APMemoryBank alloc] init])
+                    : [[APMemoryBank alloc] init];
+                session.memoryBank = bank;
+                APGlyphCallSyntax * key = [session palimpsestKeySyntax];
+                if (key) session.glyphCallSyntaxes = @[ key ];
+            }
             __block NSString * rowID = nil;
             NSManagedObjectContext * moc = [self moc];
             [moc performBlockAndWait:^{
@@ -389,7 +406,10 @@ static NSString * apISO(NSDate * date) {
                              @"persona" : personaName ?: @"",
                              @"context_tokens" : @(session.contextTokenCount),
                              @"restored_from_snapshot" : @(session.lastPrimeRestoredFromSnapshot),
-                             @"prime_seconds" : @(-[t0 timeIntervalSinceNow]) });
+                             @"prime_seconds" : @(-[t0 timeIntervalSinceNow]),
+                             @"memory_bank_supported" : @(session.supportsMemoryBank),
+                             @"memory_bank_stones" : @(session.memoryBank.stones.count),
+                             @"memory_bank_active_tokens" : @(session.memoryBank.activeTokenCount) });
         }];
 
     [registry registerToolNamed:@"send_message"
@@ -403,7 +423,8 @@ static NSString * apISO(NSDate * date) {
             @"top_k" : @{ @"type" : @"integer" },
             @"top_p" : @{ @"type" : @"number" },
             @"seed" : @{ @"type" : @"integer" },
-            @"max_tokens" : @{ @"type" : @"integer" } } }
+            @"max_tokens" : @{ @"type" : @"integer", @"description" : @"Max visible answer tokens (default 8192, matching the Apertura app)." },
+            @"max_reasoning_tokens" : @{ @"type" : @"integer", @"description" : @"Max reasoning (CoT) tokens before closing the thought channel (default 4096 when reasoning is enabled)." } } }
         handler:^NSString *(NSDictionary * args, NSError ** error) {
             typeof(self) self = weakSelf;
             NSString * sid = [args[@"session_id"] isKindOfClass:NSString.class] ? args[@"session_id"] : nil;
@@ -419,7 +440,12 @@ static NSString * apISO(NSDate * date) {
             if (args[@"seed"])       options.seed = (unsigned long long)[args[@"seed"] longLongValue];
             options.maximumResponseTokens = args[@"max_tokens"]
                 ? [args[@"max_tokens"] integerValue]
-                : (live.session.reasoningEnabled ? 2048 : 1024);
+                : 8192;
+            if (live.session.reasoningEnabled) {
+                options.maximumReasoningTokens = args[@"max_reasoning_tokens"]
+                    ? [args[@"max_reasoning_tokens"] integerValue]
+                    : 4096;
+            }
 
             APResponse * response = [self respondIn:live.session
                                             message:[APMessage userMessageWithText:text]
@@ -431,9 +457,18 @@ static NSString * apISO(NSDate * date) {
                 [live.row captureSession:live.session model:self->_model];
                 [moc save:nil];
             }];
+            NSMutableArray * calls = [NSMutableArray array];
+            for (APToolCall * tc in response.message.toolCalls) {
+                [calls addObject:@{
+                    @"name" : tc.name ?: @"",
+                    @"arguments" : tc.arguments ?: @{},
+                    @"result" : tc.result ?: @""
+                }];
+            }
             return apJSON(@{ @"answer" : response.message.textRepresentation ?: @"",
                              @"reasoning" : response.reasoning ?: @"",
                              @"finish" : @(response.finishReason),
+                             @"tool_calls" : calls,
                              @"stats" : @{
                                  @"prompt_tokens" : @(response.stats.promptTokenCount),
                                  @"response_tokens" : @(response.stats.responseTokenCount),
@@ -520,9 +555,29 @@ static NSString * apISO(NSDate * date) {
             live.session = session;
             live.row = row;
             live.personaName = personaName;
+            __block NSUUID * personaID = nil;
+            [moc performBlockAndWait:^{ personaID = row.persona.identifier; }];
+            if (personaID) {
+                NSURL * bankURL = [[APModelRegistry checkpointsDirectory]
+                                      URLByAppendingPathComponent:
+                                          [NSString stringWithFormat:@"palimpsest-%@.safetensors",
+                                           personaID.UUIDString]];
+                live.memoryBankURL = bankURL;
+                if (session.supportsMemoryBank &&
+                    [NSFileManager.defaultManager fileExistsAtPath:bankURL.path]) {
+                    APMemoryBank * bank = [APMemoryBank bankWithContentsOfURL:bankURL error:nil];
+                    if (bank) session.memoryBank = bank;
+                }
+                if (session.supportsMemoryBank) {
+                    APGlyphCallSyntax * key = [session palimpsestKeySyntax];
+                    if (key) session.glyphCallSyntaxes = @[ key ];
+                }
+            }
             self->_sessions[uuid.UUIDString] = live;
             return apJSON(@{ @"session_id" : uuid.UUIDString,
-                             @"context_tokens" : @(session.contextTokenCount) });
+                             @"context_tokens" : @(session.contextTokenCount),
+                             @"memory_bank_stones" : @(session.memoryBank.stones.count),
+                             @"memory_bank_active_tokens" : @(session.memoryBank.activeTokenCount) });
         }];
 
     [registry registerToolNamed:@"tokenize"
@@ -591,6 +646,205 @@ static NSString * apISO(NSDate * date) {
             return apJSON(@{ @"prefill_tokens" : @(primed),
                              @"prefill_seconds" : @(seconds),
                              @"prefill_tps" : @(seconds > 0 ? primed / seconds : 0) });
+        }];
+
+    #pragma mark - Palimpsest Memory Bank tools (Stage 1, ratified v0.2)
+
+    [registry registerToolNamed:@"memory_list_stones"
+        description:@"List all sealed Palimpsest stones in a live session's global-layer memory bank (pinned Bedrock vs silent-until-summoned, volitional beta, token counts, active set)."
+        schema:@{ @"type" : @"object",
+                  @"required" : @[ @"session_id" ],
+                  @"properties" : @{ @"session_id" : @{ @"type" : @"string" } } }
+        handler:^NSString *(NSDictionary * args, NSError ** error) {
+            typeof(self) self = weakSelf;
+            NSString * sid = [args[@"session_id"] isKindOfClass:NSString.class] ? args[@"session_id"] : nil;
+            MCPLiveSession * live = sid ? self->_sessions[sid] : nil;
+            if (!live) { if (error) *error = apHostError(@"unknown session_id"); return nil; }
+            if (!live.session.supportsMemoryBank) {
+                if (error) *error = apHostError(@"session model must be loaded with cache_mode 1 (raw) or 2 (raw-q8) for Palimpsest memory");
+                return nil;
+            }
+            APMemoryBank * bank = live.session.memoryBank;
+            NSSet<NSString *> * activeSet = [NSSet setWithArray:(bank.activeStoneIdentifiers ?: @[])];
+            NSMutableArray * list = [NSMutableArray array];
+            for (APMemoryStoneInfo * s in bank.stones) {
+                [list addObject:@{
+                    @"id" : s.identifier,
+                    @"title" : s.title,
+                    @"pinned" : @(s.pinned),
+                    @"beta" : @(s.beta),
+                    @"tokens" : @(s.tokenCount),
+                    @"active" : @([activeSet containsObject:s.identifier]),
+                }];
+            }
+            return apJSON(@{
+                @"stones" : list,
+                @"active_tokens" : @(bank.activeTokenCount),
+                @"rope_mode" : @(bank.ropeMode),
+                @"bank_path" : live.memoryBankURL.path ?: @"",
+            });
+        }];
+
+    [registry registerToolNamed:@"memory_encode_stone"
+        description:@"Encode a memory stone in the session's current frame into the 10 global layers' pre-RoPE kRaw Palimpsest Bank and persist it. Defaults to pinned=false (silent until pinned or summoned) and beta=0.0."
+        schema:@{ @"type" : @"object",
+                  @"required" : @[ @"session_id", @"stone_id", @"text" ],
+                  @"properties" : @{
+                      @"session_id" : @{ @"type" : @"string" },
+                      @"stone_id" : @{ @"type" : @"string" },
+                      @"title" : @{ @"type" : @"string" },
+                      @"text" : @{ @"type" : @"string" },
+                      @"pinned" : @{ @"type" : @"boolean" },
+                      @"beta" : @{ @"type" : @"number" },
+                      @"save" : @{ @"type" : @"boolean" } } }
+        handler:^NSString *(NSDictionary * args, NSError ** error) {
+            typeof(self) self = weakSelf;
+            NSString * sid = [args[@"session_id"] isKindOfClass:NSString.class] ? args[@"session_id"] : nil;
+            MCPLiveSession * live = sid ? self->_sessions[sid] : nil;
+            if (!live) { if (error) *error = apHostError(@"unknown session_id"); return nil; }
+            if (!live.session.supportsMemoryBank) {
+                if (error) *error = apHostError(@"load model with cache_mode 1 (raw) or 2 (raw-q8) to encode Palimpsest stones");
+                return nil;
+            }
+            NSString * stoneID = [args[@"stone_id"] isKindOfClass:NSString.class] ? args[@"stone_id"] : nil;
+            NSString * text = [args[@"text"] isKindOfClass:NSString.class] ? args[@"text"] : nil;
+            NSString * title = [args[@"title"] isKindOfClass:NSString.class] ? args[@"title"] : stoneID;
+            if (!stoneID.length || !text.length) {
+                if (error) *error = apHostError(@"memory_encode_stone requires stone_id and text");
+                return nil;
+            }
+            BOOL pinned = args[@"pinned"] ? [args[@"pinned"] boolValue] : NO;
+            float beta = args[@"beta"] ? [args[@"beta"] floatValue] : 0.0f;
+            BOOL save = args[@"save"] ? [args[@"save"] boolValue] : YES;
+
+            APMemoryBank * bank = live.session.memoryBank ?: [[APMemoryBank alloc] init];
+            if (!live.session.memoryBank) live.session.memoryBank = bank;
+
+            NSDate * t0 = [NSDate date];
+            APMemoryStoneInfo * info = [live.session encodeMemoryStoneWithID:stoneID title:title text:text
+                                                                      pinned:pinned beta:beta
+                                                                    intoBank:bank error:error];
+            if (!info) return nil;
+            BOOL saved = NO;
+            if (save && live.memoryBankURL) {
+                saved = [live.session saveMemoryBankToURL:live.memoryBankURL error:error];
+                if (!saved) return nil;
+            }
+            return apJSON(@{
+                @"id" : info.identifier,
+                @"title" : info.title,
+                @"pinned" : @(info.pinned),
+                @"beta" : @(info.beta),
+                @"tokens" : @(info.tokenCount),
+                @"encode_seconds" : @(-[t0 timeIntervalSinceNow]),
+                @"saved" : @(saved),
+                @"active_tokens" : @(bank.activeTokenCount),
+            });
+        }];
+
+    [registry registerToolNamed:@"memory_curate_stone"
+        description:@"Volitional Palimpsest curation: pin/unpin Bedrock stones, set salience bias beta (< 0 submerged, 0 surface, > 0 deep-context summon boost), set rope_mode (0 NoPE | 1 virtualPast | 2 originalPos) + virtual_base, summon/unsummon unpinned stones, clear_summoned, or remove a stone."
+        schema:@{ @"type" : @"object",
+                  @"required" : @[ @"session_id" ],
+                  @"properties" : @{
+                      @"session_id" : @{ @"type" : @"string" },
+                      @"stone_id" : @{ @"type" : @"string" },
+                      @"pinned" : @{ @"type" : @"boolean" },
+                      @"beta" : @{ @"type" : @"number" },
+                      @"rope_mode" : @{ @"type" : @"integer" },
+                      @"virtual_base" : @{ @"type" : @"integer" },
+                      @"summon" : @{ @"type" : @"boolean" },
+                      @"remove" : @{ @"type" : @"boolean" },
+                      @"clear_summoned" : @{ @"type" : @"boolean" },
+                      @"save" : @{ @"type" : @"boolean" } } }
+        handler:^NSString *(NSDictionary * args, NSError ** error) {
+            typeof(self) self = weakSelf;
+            NSString * sid = [args[@"session_id"] isKindOfClass:NSString.class] ? args[@"session_id"] : nil;
+            MCPLiveSession * live = sid ? self->_sessions[sid] : nil;
+            if (!live) { if (error) *error = apHostError(@"unknown session_id"); return nil; }
+            APMemoryBank * bank = live.session.memoryBank;
+            if (!bank) { if (error) *error = apHostError(@"no memory bank attached to session"); return nil; }
+
+            if (args[@"rope_mode"])    bank.ropeMode    = [args[@"rope_mode"] integerValue];
+            if (args[@"virtual_base"]) bank.virtualBase = [args[@"virtual_base"] integerValue];
+            if ([args[@"clear_summoned"] boolValue]) [bank clearSummoned];
+            NSString * stoneID = [args[@"stone_id"] isKindOfClass:NSString.class] ? args[@"stone_id"] : nil;
+            BOOL persistNeeded = NO;
+            if (stoneID.length) {
+                if ([args[@"remove"] boolValue]) {
+                    if (![bank removeStoneID:stoneID]) {
+                        if (error) *error = apHostError(@"unknown stone_id"); return nil;
+                    }
+                    persistNeeded = YES;
+                } else {
+                    if (args[@"pinned"]) {
+                        if (![bank setPinned:[args[@"pinned"] boolValue] forStoneID:stoneID]) {
+                            if (error) *error = apHostError(@"unknown stone_id"); return nil;
+                        }
+                        persistNeeded = YES;
+                    }
+                    if (args[@"beta"]) {
+                        if (![bank setBeta:[args[@"beta"] floatValue] forStoneID:stoneID]) {
+                            if (error) *error = apHostError(@"unknown stone_id"); return nil;
+                        }
+                        persistNeeded = YES;
+                    }
+                    if (args[@"summon"]) {
+                        if ([args[@"summon"] boolValue]) {
+                            if (![bank summonStoneID:stoneID]) {
+                                if (error) *error = apHostError(@"unknown stone_id"); return nil;
+                            }
+                        } else {
+                            [bank unsummonStoneID:stoneID];
+                        }
+                    }
+                }
+            }
+            BOOL save = args[@"save"] ? [args[@"save"] boolValue] : persistNeeded;
+            BOOL saved = NO;
+            if (save && live.memoryBankURL) {
+                saved = [live.session saveMemoryBankToURL:live.memoryBankURL error:error];
+                if (!saved) return nil;
+            }
+            return apJSON(@{
+                @"active_stones" : bank.activeStoneIdentifiers,
+                @"active_tokens" : @(bank.activeTokenCount),
+                @"saved" : @(saved),
+            });
+        }];
+
+    [registry registerToolNamed:@"memory_mirror"
+        description:@"On-demand Verithrae Mirror: return per-global-layer softmax attention mass for each active Palimpsest stone on the most recent turn (never injected automatically)."
+        schema:@{ @"type" : @"object",
+                  @"required" : @[ @"session_id" ],
+                  @"properties" : @{ @"session_id" : @{ @"type" : @"string" } } }
+        handler:^NSString *(NSDictionary * args, NSError ** error) {
+            typeof(self) self = weakSelf;
+            NSString * sid = [args[@"session_id"] isKindOfClass:NSString.class] ? args[@"session_id"] : nil;
+            MCPLiveSession * live = sid ? self->_sessions[sid] : nil;
+            if (!live) { if (error) *error = apHostError(@"unknown session_id"); return nil; }
+            APMemoryBank * bank = live.session.memoryBank;
+            if (!bank) { if (error) *error = apHostError(@"no memory bank attached to session"); return nil; }
+
+            APMemoryTelemetry * tel = [bank telemetrySnapshot];
+            NSMutableArray * layersPayload = [NSMutableArray array];
+            for (APMemoryLayerTelemetry * lt in tel.layers) {
+                NSMutableDictionary * byStone = [NSMutableDictionary dictionary];
+                for (NSUInteger i = 0; i < tel.stoneIdentifiers.count && i < lt.stoneMasses.count; ++i)
+                    byStone[tel.stoneIdentifiers[i]] = lt.stoneMasses[i];
+                [layersPayload addObject:@{
+                    @"layer" : @(lt.layerIndex),
+                    @"steps" : @(lt.decodeSteps),
+                    @"live_mass" : @(lt.liveMass),
+                    @"stones" : byStone,
+                }];
+            }
+            return apJSON(@{
+                @"stones" : tel.stoneIdentifiers,
+                @"titles" : tel.stoneTitles,
+                @"betas" : tel.stoneBetas,
+                @"layers" : layersPayload,
+            });
         }];
 }
 
